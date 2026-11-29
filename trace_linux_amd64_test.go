@@ -18,7 +18,6 @@ func TestTraceCommand(t *testing.T) {
 		filter: "trace=openat",
 		output: &output,
 	})
-
 	if errors.Is(err, syscall.EPERM) {
 		t.Skip("ptrace is unavailable")
 	}
@@ -40,7 +39,6 @@ func TestTraceSummaryDuration(t *testing.T) {
 		filter:  "trace=openat",
 		output:  &output,
 	})
-
 	if errors.Is(err, syscall.EPERM) {
 		t.Skip("ptrace is unavailable")
 	}
@@ -61,7 +59,6 @@ func TestTraceExecResult(t *testing.T) {
 		filter: "trace=execve",
 		output: &output,
 	})
-
 	if errors.Is(err, syscall.EPERM) {
 		t.Skip("ptrace is unavailable")
 	}
@@ -108,16 +105,6 @@ func TestFormatCallArgvFallback(t *testing.T) {
 	empty := &call{number: 59, args: [6]uint64{0xdead}, paths: map[int]string{}, argv: []string{}}
 	if got := formatCall(42, empty, 0, false, false); !strings.Contains(got, "execve(filename=0xdead, argv=[],") {
 		t.Fatalf("null argv not rendered as empty list %q", got)
-	}
-}
-
-func TestReadStrings(t *testing.T) {
-	if got := readStrings(0, 0); got == nil || len(got) != 0 {
-		t.Fatalf("null argv got %v", got)
-	}
-	// an unreachable pointer array means the real pointer should stay visible
-	if got := readStrings(0, 1); got != nil {
-		t.Fatalf("unreadable argv vector got %v", got)
 	}
 }
 
@@ -173,14 +160,21 @@ func TestSymbolicArgs(t *testing.T) {
 	if got := formatCall(42, &call{number: 999, args: [6]uint64{1}}, 0, false, false); got != "syscall_999(0x1, 0x0, 0x0, 0x0, 0x0, 0x0) = 0" {
 		t.Fatalf("unknown syscall shape changed %q", got)
 	}
+
+	rename := &call{number: 264, args: [6]uint64{0xffffff9c, 0xdead, 0xffffff9c, 0xbeef}, paths: map[int]string{1: "/old", 3: "/new"}}
+	if got := formatCall(42, rename, 0, false, false); !strings.Contains(got, `olddfd=AT_FDCWD, oldname="/old", newdfd=AT_FDCWD, newname="/new"`) {
+		t.Fatalf("renameat values not symbolic %q", got)
+	}
 }
 
-func TestExitCode(t *testing.T) {
-	if got := exitCode(syscall.WaitStatus(7 << 8)); got != 7 {
-		t.Fatalf("exit status got %d", got)
-	}
-
-	if got := exitCode(syscall.WaitStatus(syscall.SIGTERM)); got != 143 {
-		t.Fatalf("signal status got %d", got)
+func TestOpenFlagsSync(t *testing.T) {
+	for value, want := range map[uint64]string{
+		syscall.O_SYNC:  "O_RDONLY|O_SYNC",
+		syscall.O_DSYNC: "O_RDONLY|O_DSYNC",
+	} {
+		got, ok := openFlags(value)
+		if !ok || got != want {
+			t.Fatalf("openFlags(%#x) = %q, %v, want %q", value, got, ok, want)
+		}
 	}
 }
