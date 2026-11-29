@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"os/exec"
 	"regexp"
 	"strings"
 	"syscall"
@@ -77,6 +78,50 @@ func TestTraceExecResult(t *testing.T) {
 	}
 }
 
+func TestTraceArgvTruncation(t *testing.T) {
+	// the initial exec is not traced, so the shell must exec a long argv itself
+	command := "exec /bin/true" + strings.Repeat(" arg", 70)
+
+	var output bytes.Buffer
+	code, err := trace([]string{"/bin/sh", "-c", command}, options{
+		filter: "trace=execve",
+		output: &output,
+	})
+	if errors.Is(err, syscall.EPERM) {
+		t.Skip("ptrace is unavailable")
+	}
+
+	if err != nil || code != 0 {
+		t.Fatalf("trace returned %d and %v", code, err)
+	}
+
+	if got := output.String(); !strings.Contains(got, `, "..."], envp=`) {
+		t.Fatalf("long argv not marked as truncated in trace %q", got)
+	}
+}
+
+func TestTraceAttach(t *testing.T) {
+	cmd := exec.Command("/bin/sh", "-c", "sleep 1; exit 5")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start tracee: %v", err)
+	}
+	defer func() { _ = cmd.Wait() }()
+
+	var output bytes.Buffer
+	code, err := trace(nil, options{pid: cmd.Process.Pid, output: &output})
+	if errors.Is(err, syscall.EPERM) {
+		t.Skip("ptrace is unavailable")
+	}
+
+	if err != nil || code != 5 {
+		t.Fatalf("trace returned %d and %v", code, err)
+	}
+
+	if output.Len() == 0 {
+		t.Fatal("attached trace produced no syscalls")
+	}
+}
+
 func TestFormatCallArgv(t *testing.T) {
 	c := &call{number: 322, args: [6]uint64{1, 2, 0xdead}, paths: map[int]string{1: "/bin/true"}, argv: []string{"/bin/true", "--", "flag"}}
 	got := formatCall(42, c, 0, false, false)
@@ -110,9 +155,9 @@ func TestFormatCallArgvFallback(t *testing.T) {
 
 func TestFormatCallPalette(t *testing.T) {
 	c := &call{number: 257, args: [6]uint64{1, 2}, paths: map[int]string{1: "/missing"}}
-	p := palette{dim: "<dim>", name: "<name>", args: [3]string{"<a0>", "<a1>", "<a2>"}, ok: "<ok>", err: "<err>"}
+	p := palette{dim: "<dim>", args: [3]string{"<a0>", "<a1>", "<a2>"}, ok: "<ok>", err: "<err>"}
 	got := formatCallWith(p, 42, c, -2, true, true)
-	want := `<dim>[42]` + reset + ` <name>openat` + reset + `<dim>(` + reset +
+	want := `<dim>[42]` + reset + ` openat` + `<dim>(` + reset +
 		`<dim>dfd=` + reset + `<a0>0x1` + reset + `<dim>, ` + reset +
 		`<dim>filename=` + reset + `<a1>"/missing"` + reset + `<dim>, ` + reset +
 		`<dim>flags=` + reset + `<a2>O_RDONLY` + reset + `<dim>, ` + reset +
