@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -20,6 +21,7 @@ type call struct {
 	args   [6]uint64
 	paths  map[int]string
 	argv   []string
+	start  time.Time
 }
 
 type task struct {
@@ -28,7 +30,10 @@ type task struct {
 	newborn bool
 }
 
-type totals struct{ count, failed int }
+type totals struct {
+	count, failed int
+	duration      time.Duration
+}
 
 func trace(args []string, opts options) (int, error) {
 	runtime.LockOSThread()
@@ -161,7 +166,7 @@ func trace(args []string, opts options) (int, error) {
 
 			switch info[0] {
 			case 1:
-				c := &call{number: binary.LittleEndian.Uint64(info[24:32]), paths: map[int]string{}}
+				c := &call{number: binary.LittleEndian.Uint64(info[24:32]), paths: map[int]string{}, start: time.Now()}
 				for i := range c.args {
 					c.args[i] = binary.LittleEndian.Uint64(info[32+i*8:])
 				}
@@ -203,7 +208,7 @@ func trace(args []string, opts options) (int, error) {
 		sort.Strings(names)
 		for _, name := range names {
 			c := counts[name]
-			if _, err := fmt.Fprintf(opts.output, "%s  calls %d  errors %d\n", name, c.count, c.failed); err != nil {
+			if _, err := fmt.Fprintf(opts.output, "%s  calls %d  errors %d  %s\n", name, c.count, c.failed, c.duration); err != nil {
 				return 1, err
 			}
 		}
@@ -222,6 +227,7 @@ func reportCall(opts options, tid int, c *call, result int64, failed bool, count
 		if failed {
 			total.failed++
 		}
+		total.duration += time.Since(c.start)
 
 		counts[name] = total
 		return nil
@@ -235,7 +241,12 @@ func (o options) palette() palette {
 	if !o.colour {
 		return palette{}
 	}
-	return palette{pid: "\x1b[2m", name: "\x1b[1m", ok: "\x1b[32m", err: "\x1b[31m"}
+	return palette{
+		dim:  "\x1b[2m",
+		args: [3]string{"\x1b[34m", "\x1b[33m", "\x1b[32m"},
+		ok:   "\x1b[32m",
+		err:  "\x1b[31m",
+	}
 }
 
 func matches(filter, name string) bool {
@@ -328,7 +339,9 @@ func syscallName(number uint64) string {
 }
 
 type palette struct {
-	pid, name, ok, err string
+	dim, name string
+	args      [3]string
+	ok, err   string
 }
 
 const reset = "\x1b[0m"
@@ -338,6 +351,11 @@ func (p palette) wrap(style, text string) string {
 		return text
 	}
 	return style + text + reset
+}
+
+// argStyle cycles through three styles so neighbouring argument values differ.
+func (p palette) argStyle(i int) string {
+	return p.args[i%len(p.args)]
 }
 
 func formatCall(pid int, c *call, result int64, failed, showPID bool) string {
@@ -361,7 +379,12 @@ func formatCallWith(p palette, pid int, c *call, result int64, failed, showPID b
 		args[i] = "[" + strings.Join(quoted, ", ") + "]"
 	}
 
-	line := p.wrap(p.name, syscallName(c.number)) + "(" + strings.Join(args, ", ") + ") = "
+	for i := range args {
+		args[i] = p.wrap(p.argStyle(i), args[i])
+	}
+
+	line := p.wrap(p.name, syscallName(c.number)) + p.wrap(p.dim, "(") +
+		strings.Join(args, p.wrap(p.dim, ", ")) + p.wrap(p.dim, ")") + p.wrap(p.dim, " = ")
 	text := fmt.Sprintf("%d", result)
 	style := p.ok
 	if failed {
@@ -373,7 +396,7 @@ func formatCallWith(p palette, pid int, c *call, result int64, failed, showPID b
 
 	line += p.wrap(style, text)
 	if showPID {
-		line = p.wrap(p.pid, fmt.Sprintf("[%d]", pid)) + " " + line
+		line = p.wrap(p.dim, fmt.Sprintf("[%d]", pid)) + " " + line
 	}
 	return line
 }
