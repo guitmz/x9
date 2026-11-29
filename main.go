@@ -1,0 +1,85 @@
+package main
+
+import (
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+)
+
+type options struct {
+	pid     int
+	follow  bool
+	failed  bool
+	summary bool
+	filter  string
+	output  io.Writer
+	colour  bool
+}
+
+func main() {
+	var opts options
+	var output string
+	flag.IntVar(&opts.pid, "p", 0, "attach to a process")
+	flag.BoolVar(&opts.follow, "f", false, "follow child processes")
+	flag.BoolVar(&opts.failed, "Z", false, "show failed calls")
+	flag.BoolVar(&opts.summary, "c", false, "show syscall counts")
+	flag.StringVar(&opts.filter, "e", "", "show named calls such as trace=openat,close")
+	flag.StringVar(&output, "o", "", "write trace to a file")
+	flag.Usage = func() {
+		fmt.Fprintln(os.Stderr, "usage: x9 [options] -- command [args...]")
+		flag.PrintDefaults()
+	}
+	flag.Parse()
+
+	args := flag.Args()
+	if (opts.pid > 0) == (len(args) > 0) || opts.pid < 0 {
+		flag.Usage()
+		os.Exit(2)
+	}
+
+	if opts.filter != "" && !strings.HasPrefix(opts.filter, "trace=") {
+		fmt.Fprintln(os.Stderr, "filter must start with trace=")
+		os.Exit(2)
+	}
+
+	opts.output = os.Stderr
+	if output != "" {
+		file, err := os.Create(output)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		opts.output = file
+	}
+
+	opts.colour = colourEnabled(opts.output)
+	code, err := trace(args, opts)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		code = 1
+	}
+
+	if file, ok := opts.output.(*os.File); ok && output != "" {
+		if err := file.Close(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			code = 1
+		}
+	}
+	os.Exit(code)
+}
+
+func colourEnabled(w io.Writer) bool {
+	if os.Getenv("NO_COLOR") != "" {
+		return false
+	}
+
+	file, ok := w.(*os.File)
+	if !ok {
+		return false
+	}
+
+	info, err := file.Stat()
+	return err == nil && info.Mode()&os.ModeCharDevice != 0
+}
