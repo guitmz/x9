@@ -7,6 +7,15 @@ import (
 	"testing"
 )
 
+func TestDefaultOutput(t *testing.T) {
+	if defaultOutput(true) != os.Stdout {
+		t.Fatal("json output is not stdout")
+	}
+	if defaultOutput(false) != os.Stderr {
+		t.Fatal("text output is not stderr")
+	}
+}
+
 func TestColourEnabled(t *testing.T) {
 	t.Run("buffer", func(t *testing.T) {
 		if colourEnabled(&bytes.Buffer{}) {

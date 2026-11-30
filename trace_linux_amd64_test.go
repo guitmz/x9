@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"os/exec"
 	"regexp"
@@ -48,7 +49,7 @@ func TestTraceSummaryDuration(t *testing.T) {
 		t.Fatalf("trace returned %d and %v", code, err)
 	}
 
-	want := regexp.MustCompile(`(?m)^openat  calls \d+  errors \d+  (0s|\d+(\.\d+)?(ns|µs|ms|s))$`)
+	want := regexp.MustCompile("(?m)^syscall\\s+calls\\s+errors\\s+time\\s+time %\\s+usecs/call\n(openat\\s+\\d+\\s+\\d+\\s+(0s|\\d+(\\.\\d+)?(ns|µs|ms|s))\\s+\\d+\\.\\d\\s+\\d+\n)+total\\s+\\d+\\s+\\d+\\s+(0s|\\d+(\\.\\d+)?(ns|µs|ms|s))\\s+100\\.0\\s+\\d+$")
 	if !want.MatchString(output.String()) {
 		t.Fatalf("unexpected summary in trace %q", output.String())
 	}
@@ -134,7 +135,7 @@ func TestFormatCallArgv(t *testing.T) {
 func TestFormatCall(t *testing.T) {
 	c := &call{number: 257, args: [6]uint64{1, 2}, paths: map[int]string{1: "/missing"}}
 	got := formatCall(42, c, -2, true, true)
-	if !strings.HasPrefix(got, "[42] openat(dfd=0x1, filename=\"/missing\",") || !strings.HasSuffix(got, "= -2 (no such file or directory)") {
+	if !strings.HasPrefix(got, "[42] openat(dfd=0x1, filename=\"/missing\",") || !strings.HasSuffix(got, "= -2 ENOENT (no such file or directory)") {
 		t.Fatalf("unexpected output %q", got)
 	}
 }
@@ -142,7 +143,7 @@ func TestFormatCall(t *testing.T) {
 func TestFormatCallArgvFallback(t *testing.T) {
 	unreadable := &call{number: 59, args: [6]uint64{0xdead, 0xdead}, paths: map[int]string{}}
 	got := formatCall(42, unreadable, -14, true, false)
-	want := `execve(filename=0xdead, argv=0xdead, envp=0x0, 0x0, 0x0, 0x0) = -14 (bad address)`
+	want := `execve(filename=0xdead, argv=0xdead, envp=0x0, 0x0, 0x0, 0x0) = -14 EFAULT (bad address)`
 	if got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
@@ -156,23 +157,23 @@ func TestFormatCallArgvFallback(t *testing.T) {
 func TestFormatCallPalette(t *testing.T) {
 	c := &call{number: 257, args: [6]uint64{1, 2}, paths: map[int]string{1: "/missing"}}
 	p := palette{dim: "<dim>", args: [3]string{"<a0>", "<a1>", "<a2>"}, ok: "<ok>", err: "<err>"}
-	got := formatCallWith(p, 42, c, -2, true, true)
+	got := formatCallWith(p, 42, c, -2, true, true, false)
 	want := `<dim>[42]` + reset + ` openat` + `<dim>(` + reset +
 		`<dim>dfd=` + reset + `<a0>0x1` + reset + `<dim>, ` + reset +
 		`<dim>filename=` + reset + `<a1>"/missing"` + reset + `<dim>, ` + reset +
 		`<dim>flags=` + reset + `<a2>O_RDONLY` + reset + `<dim>, ` + reset +
 		`<dim>mode=` + reset + `<a0>0x0` + reset + `<dim>, ` + reset +
 		`<a1>0x0` + reset + `<dim>, ` + reset + `<a2>0x0` + reset +
-		`<dim>)` + reset + `<dim> = ` + reset + `<err>-2 (no such file or directory)` + reset
+		`<dim>)` + reset + `<dim> = ` + reset + `<err>-2 ENOENT (no such file or directory)` + reset
 	if got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 
-	if plain := formatCallWith(palette{}, 42, c, -2, true, true); plain != formatCall(42, c, -2, true, true) {
+	if plain := formatCallWith(palette{}, 42, c, -2, true, true, false); plain != formatCall(42, c, -2, true, true) {
 		t.Fatalf("plain palette changed output %q", plain)
 	}
 
-	if success := formatCallWith(p, 42, &call{number: 257, args: [6]uint64{}}, 0, false, false); !strings.Contains(success, "= "+reset+"<ok>0"+reset) {
+	if success := formatCallWith(p, 42, &call{number: 257, args: [6]uint64{}}, 0, false, false, false); !strings.Contains(success, "= "+reset+"<ok>0"+reset) {
 		t.Fatalf("success not marked green %q", success)
 	}
 }
@@ -212,6 +213,80 @@ func TestSymbolicArgs(t *testing.T) {
 	}
 }
 
+func TestTraceJSONLines(t *testing.T) {
+	var output bytes.Buffer
+	code, err := trace([]string{"/bin/true"}, options{json: true, output: &output})
+	if errors.Is(err, syscall.EPERM) {
+		t.Skip("ptrace is unavailable")
+	}
+
+	if err != nil || code != 0 {
+		t.Fatalf("trace returned %d and %v", code, err)
+	}
+
+	openat := false
+	for _, line := range strings.Split(strings.TrimSuffix(output.String(), "\n"), "\n") {
+		if !json.Valid([]byte(line)) {
+			t.Fatalf("invalid JSON line %q", line)
+		}
+
+		var got jsonCall
+		if err := json.Unmarshal([]byte(line), &got); err != nil {
+			t.Fatalf("decode line %q: %v", line, err)
+		}
+		if got.Syscall == "openat" && got.Args[0].Value == "AT_FDCWD" {
+			openat = true
+		}
+	}
+	if !openat {
+		t.Fatalf("no openat with AT_FDCWD in trace %q", output.String())
+	}
+}
+
+func TestFormatJSONCall(t *testing.T) {
+	c := &call{number: 257, args: [6]uint64{0xffffffffffffff9c, 2, syscall.O_RDONLY}, paths: map[int]string{1: "/missing"}}
+	got, err := json.Marshal(jsonCallFor(42, c, -2, true, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := `{"pid":42,"syscall":"openat","args":[{"name":"dfd","value":"AT_FDCWD"},{"name":"filename","value":"\"/missing\""},{"name":"flags","value":"O_RDONLY"},{"name":"mode","value":"0x0"},{"name":"arg4","value":"0x0"},{"name":"arg5","value":"0x0"}],"result":-2,"error":"ENOENT (no such file or directory)"}`
+	if string(got) != want {
+		t.Fatalf("got %s, want %s", got, want)
+	}
+
+	// a successful call carries no error field
+	ok, err := json.Marshal(jsonCallFor(42, &call{number: 3}, 7, false, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(ok), `"error"`) {
+		t.Fatalf("unexpected error field in %s", ok)
+	}
+}
+
+func TestFormatJSONCallRepeatsNames(t *testing.T) {
+	c := &call{number: 157, args: [6]uint64{1, 2, 3, 4, 5, 6}}
+	got := jsonCallFor(42, c, 0, false, false)
+
+	if len(got.Args) != 6 {
+		t.Fatalf("got %d args, want 6", len(got.Args))
+	}
+	want := []jsonArg{
+		{Name: "option", Value: "0x1"},
+		{Name: "arg2", Value: "0x2"},
+		{Name: "arg3", Value: "0x3"},
+		{Name: "arg4", Value: "0x4"},
+		{Name: "arg5", Value: "0x5"},
+		{Name: "arg5", Value: "0x6"},
+	}
+	for i := range want {
+		if got.Args[i] != want[i] {
+			t.Fatalf("arg %d is %+v, want %+v", i, got.Args[i], want[i])
+		}
+	}
+}
+
 func TestOpenFlagsSync(t *testing.T) {
 	for value, want := range map[uint64]string{
 		syscall.O_SYNC:  "O_RDONLY|O_SYNC",
@@ -221,5 +296,62 @@ func TestOpenFlagsSync(t *testing.T) {
 		if !ok || got != want {
 			t.Fatalf("openFlags(%#x) = %q, %v, want %q", value, got, ok, want)
 		}
+	}
+}
+
+func TestFlagDecoders(t *testing.T) {
+	known := []struct {
+		name  string
+		index int
+		value uint64
+		want  string
+	}{
+		{"mmap", 2, syscall.PROT_READ | syscall.PROT_WRITE, "PROT_READ|PROT_WRITE"},
+		{"mmap", 2, syscall.PROT_NONE, "PROT_NONE"},
+		{"mmap", 3, syscall.MAP_PRIVATE | syscall.MAP_ANONYMOUS, "MAP_PRIVATE|MAP_ANONYMOUS"},
+		{"clone", 0, syscall.CLONE_VM | syscall.CLONE_FS, "CLONE_VM|CLONE_FS"},
+		{"wait4", 2, syscall.WNOHANG | syscall.WUNTRACED, "WNOHANG|WUNTRACED"},
+		{"fcntl", 1, syscall.F_GETFD, "F_GETFD"},
+		{"arch_prctl", 0, 0x1001, "ARCH_SET_GS"},
+		{"arch_prctl", 0, 0x1003, "ARCH_GET_FS"},
+	}
+	for _, tc := range known {
+		got, ok := symbolicArg(tc.name, tc.index, tc.value)
+		if !ok || got != tc.want {
+			t.Fatalf("%s argument %d for %#x = %q, %v, want %q", tc.name, tc.index, tc.value, got, ok, tc.want)
+		}
+	}
+
+	// unknown bits and unknown values stay raw
+	for _, tc := range []struct {
+		name  string
+		index int
+		value uint64
+	}{
+		{"mmap", 2, 1 << 40},
+		{"clone", 0, 1 << 40},
+		{"fcntl", 1, 0x9999},
+		{"arch_prctl", 0, 0x9999},
+	} {
+		if got, ok := symbolicArg(tc.name, tc.index, tc.value); ok || got != "" {
+			t.Fatalf("%s argument %d for %#x decoded to %q", tc.name, tc.index, tc.value, got)
+		}
+	}
+}
+
+func TestFormatCallBuffer(t *testing.T) {
+	c := &call{number: syscall.SYS_WRITE, args: [6]uint64{1, 0xdead, 3}, buf: `"hi\n"`}
+	want := `write(fd=0x1, buf="hi\n", count=0x3, 0x0, 0x0, 0x0) = 3`
+	if got := formatCall(42, c, 3, false, false); got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+
+	data, err := json.Marshal(jsonCallFor(42, c, 3, false, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantJSON := `{"pid":42,"syscall":"write","args":[{"name":"fd","value":"0x1"},{"name":"buf","value":"\"hi\\n\""},{"name":"count","value":"0x3"},{"name":"arg3","value":"0x0"},{"name":"arg4","value":"0x0"},{"name":"arg5","value":"0x0"}],"result":3}`
+	if string(data) != wantJSON {
+		t.Fatalf("got %s, want %s", data, wantJSON)
 	}
 }
