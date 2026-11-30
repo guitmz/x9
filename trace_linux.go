@@ -744,9 +744,9 @@ func formatCallWith(p palette, pid int, c *call, result int64, failed, showPID, 
 
 	var line string
 	if multiline {
-		line = name + p.wrap(p.dim, "(") + "\n    " +
-			strings.Join(args, p.wrap(p.dim, ",")+"\n    ") + "\n" +
-			p.wrap(p.dim, "  )") + p.wrap(p.dim, " = ")
+		line = name + p.wrap(p.dim, "(") + "\n  " +
+			strings.Join(args, p.wrap(p.dim, ",")+"\n  ") + "\n" +
+			p.wrap(p.dim, ")") + p.wrap(p.dim, " = ")
 	} else {
 		line = name + p.wrap(p.dim, "(") +
 			strings.Join(args, p.wrap(p.dim, ", ")) + p.wrap(p.dim, ")") + p.wrap(p.dim, " = ")

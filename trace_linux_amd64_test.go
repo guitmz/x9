@@ -357,13 +357,13 @@ func TestFormatCallPalette(t *testing.T) {
 func TestFormatCallMultiline(t *testing.T) {
 	c := &call{number: 257, args: [6]uint64{0xffffffffffffff9c, 0x1, syscall.O_RDONLY | syscall.O_CLOEXEC}, paths: map[int]string{1: "/etc/ld.so.cache"}}
 	want := "openat(\n" +
-		"    dfd = AT_FDCWD,\n" +
-		"    filename = \"/etc/ld.so.cache\",\n" +
-		"    flags = O_RDONLY|O_CLOEXEC,\n" +
-		"    mode = 0x0,\n" +
-		"    0x0,\n" +
-		"    0x0\n" +
-		"  ) = 3"
+		"  dfd = AT_FDCWD,\n" +
+		"  filename = \"/etc/ld.so.cache\",\n" +
+		"  flags = O_RDONLY|O_CLOEXEC,\n" +
+		"  mode = 0x0,\n" +
+		"  0x0,\n" +
+		"  0x0\n" +
+		") = 3"
 	if got := formatCallWith(palette{}, 42, c, 3, false, false, false, true); got != want {
 		t.Fatalf("multiline got %q, want %q", got, want)
 	}
