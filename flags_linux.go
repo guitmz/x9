@@ -17,16 +17,19 @@ var dirfdArgs = map[string][]int{
 	"statx": {0}, "openat2": {0},
 }
 
-var openFlagArgs = map[string]int{"open": 1, "openat": 2}
-
 // bitName is one bit in a flag word.
 type bitName struct {
 	bit  uint64
 	name string
 }
 
-// O_SYNC includes O_DSYNC so it must come first.
+// O_SYNC includes O_DSYNC so it must come before O_DSYNC.
+// An empty name masks the access mode field that the following entries name.
 var openFlagBits = []bitName{
+	{syscall.O_ACCMODE, ""},
+	{syscall.O_RDONLY, "O_RDONLY"},
+	{syscall.O_WRONLY, "O_WRONLY"},
+	{syscall.O_RDWR, "O_RDWR"},
 	{syscall.O_CREAT, "O_CREAT"},
 	{syscall.O_EXCL, "O_EXCL"},
 	{syscall.O_NOCTTY, "O_NOCTTY"},
@@ -41,14 +44,6 @@ var openFlagBits = []bitName{
 	{syscall.O_DIRECTORY, "O_DIRECTORY"},
 	{syscall.O_CLOEXEC, "O_CLOEXEC"},
 }
-
-// argument indexes are from the amd64 layout, s390x places clone flags at index 1
-var protArgs = map[string]int{"mmap": 2}
-var mmapFlagArgs = map[string]int{"mmap": 3}
-var cloneFlagArgs = map[string]int{"clone": 0}
-var waitFlagArgs = map[string]int{"wait4": 2}
-var fcntlCmdArgs = map[string]int{"fcntl": 1}
-var archPrctlArgs = map[string]int{"arch_prctl": 0}
 
 var protBits = []bitName{
 	{0, "PROT_NONE"},
@@ -140,6 +135,24 @@ var archPrctlCodes = map[uint64]string{
 	0x1004: "ARCH_GET_GS",
 }
 
+// argDecode names the argument that carries a flag word or a value code.
+type argDecode struct {
+	index  int
+	bits   []bitName
+	values map[uint64]string
+}
+
+// argument indexes are from the amd64 layout, s390x places clone flags at index 1
+var argDecodes = map[string][]argDecode{
+	"open":       {{1, openFlagBits, nil}},
+	"openat":     {{2, openFlagBits, nil}},
+	"mmap":       {{2, protBits, nil}, {3, mmapFlagBits, nil}},
+	"clone":      {{0, cloneBits, nil}},
+	"wait4":      {{2, waitBits, nil}},
+	"fcntl":      {{1, nil, fcntlCmds}},
+	"arch_prctl": {{0, nil, archPrctlCodes}},
+}
+
 // symbolicArg names the working directory for dirfd arguments and decodes flag words.
 func symbolicArg(name string, index int, value uint64) (string, bool) {
 	// a dirfd is an int, so the upper half of the register can be zero
@@ -149,30 +162,17 @@ func symbolicArg(name string, index int, value uint64) (string, bool) {
 		}
 	}
 
-	if i, ok := openFlagArgs[name]; ok && i == index {
-		return openFlags(value)
-	}
-	if i, ok := protArgs[name]; ok && i == index {
-		return bitNames(protBits, value)
-	}
-	if i, ok := mmapFlagArgs[name]; ok && i == index {
-		return bitNames(mmapFlagBits, value)
-	}
-	if i, ok := cloneFlagArgs[name]; ok && i == index {
-		return bitNames(cloneBits, value)
-	}
-	if i, ok := waitFlagArgs[name]; ok && i == index {
-		return bitNames(waitBits, value)
-	}
-	if i, ok := fcntlCmdArgs[name]; ok && i == index {
-		if cmd, ok := fcntlCmds[value]; ok {
-			return cmd, true
+	for _, decode := range argDecodes[name] {
+		if decode.index != index {
+			continue
 		}
-	}
-	if i, ok := archPrctlArgs[name]; ok && i == index {
-		if code, ok := archPrctlCodes[value]; ok {
-			return code, true
+		if decode.values != nil {
+			if text, ok := decode.values[value]; ok {
+				return text, true
+			}
+			return "", false
 		}
+		return bitNames(decode.bits, value)
 	}
 	return "", false
 }
@@ -181,9 +181,24 @@ func symbolicArg(name string, index int, value uint64) (string, bool) {
 func bitNames(bits []bitName, value uint64) (string, bool) {
 	var names []string
 	rest := value
+
+	// a leading empty name masks a field whose names follow
+	var field uint64
+	if len(bits) > 0 && bits[0].name == "" {
+		field = bits[0].bit
+		bits = bits[1:]
+	}
+	if field != 0 && value&field == field {
+		return "", false
+	}
+	zero := value == 0
+	if field != 0 {
+		zero = value&field == 0
+	}
+
 	for _, flag := range bits {
 		if flag.bit == 0 {
-			if value == 0 {
+			if zero {
 				names = append(names, flag.name)
 			}
 			continue
@@ -252,34 +267,4 @@ func errnoText(err syscall.Errno) string {
 		return name + " (" + err.Error() + ")"
 	}
 	return err.Error()
-}
-
-// openFlags spells a flag set and reports false when unknown bits remain.
-func openFlags(value uint64) (string, bool) {
-	var mode string
-	switch value & syscall.O_ACCMODE {
-	case syscall.O_RDONLY:
-		mode = "O_RDONLY"
-	case syscall.O_WRONLY:
-		mode = "O_WRONLY"
-	case syscall.O_RDWR:
-		mode = "O_RDWR"
-	default:
-		return "", false
-	}
-
-	rest := value &^ syscall.O_ACCMODE
-	names := []string{mode}
-	for _, flag := range openFlagBits {
-		if rest&flag.bit != flag.bit {
-			continue
-		}
-		names = append(names, flag.name)
-		rest &^= flag.bit
-	}
-
-	if rest != 0 {
-		return "", false
-	}
-	return strings.Join(names, "|"), true
 }

@@ -5,7 +5,6 @@ package main
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"os/exec"
 	"regexp"
 	"strings"
@@ -20,9 +19,7 @@ func TestTraceCommand(t *testing.T) {
 		filter: "trace=openat",
 		output: &output,
 	})
-	if errors.Is(err, syscall.EPERM) {
-		t.Skip("ptrace is unavailable")
-	}
+	skipIfPtraceDenied(t, err)
 
 	if err != nil || code != 7 {
 		t.Fatalf("trace returned %d and %v", code, err)
@@ -30,6 +27,43 @@ func TestTraceCommand(t *testing.T) {
 
 	if !strings.Contains(output.String(), `"/dev/null"`) {
 		t.Fatalf("missing child open in trace %q", output.String())
+	}
+}
+
+func TestTraceQuietByDefault(t *testing.T) {
+	var output bytes.Buffer
+	quiet, err := trace([]string{"/bin/sh", "-c", "echo hi"}, options{
+		filter: "trace=write",
+		output: &output,
+	})
+	skipIfPtraceDenied(t, err)
+
+	if err != nil || quiet != 0 {
+		t.Fatalf("trace returned %d and %v", quiet, err)
+	}
+
+	wrote := false
+	for _, line := range strings.Split(output.String(), "\n") {
+		if line == "hi" {
+			t.Fatalf("tracee print reached the trace %q", output.String())
+		}
+		wrote = wrote || strings.Contains(line, `buf="hi\n"`)
+	}
+	if !wrote {
+		t.Fatalf("missing write buffer in trace %q", output.String())
+	}
+
+	// the same print goes to the terminal with -F and never reaches the buffer
+	output.Reset()
+	code, err := trace([]string{"/bin/sh", "-c", "echo hi"}, options{
+		forward: true,
+		filter:  "trace=write",
+		output:  &output,
+	})
+	skipIfPtraceDenied(t, err)
+
+	if err != nil || code != 0 || output.Len() == 0 {
+		t.Fatalf("forward trace returned %d, %v with %q", code, err, output.String())
 	}
 }
 
@@ -41,9 +75,7 @@ func TestTraceSummaryDuration(t *testing.T) {
 		filter:  "trace=openat",
 		output:  &output,
 	})
-	if errors.Is(err, syscall.EPERM) {
-		t.Skip("ptrace is unavailable")
-	}
+	skipIfPtraceDenied(t, err)
 
 	if err != nil || code != 0 {
 		t.Fatalf("trace returned %d and %v", code, err)
@@ -61,9 +93,7 @@ func TestTraceExecResult(t *testing.T) {
 		filter: "trace=execve",
 		output: &output,
 	})
-	if errors.Is(err, syscall.EPERM) {
-		t.Skip("ptrace is unavailable")
-	}
+	skipIfPtraceDenied(t, err)
 
 	if err != nil || code != 0 {
 		t.Fatalf("trace returned %d and %v", code, err)
@@ -88,9 +118,7 @@ func TestTraceArgvTruncation(t *testing.T) {
 		filter: "trace=execve",
 		output: &output,
 	})
-	if errors.Is(err, syscall.EPERM) {
-		t.Skip("ptrace is unavailable")
-	}
+	skipIfPtraceDenied(t, err)
 
 	if err != nil || code != 0 {
 		t.Fatalf("trace returned %d and %v", code, err)
@@ -98,6 +126,30 @@ func TestTraceArgvTruncation(t *testing.T) {
 
 	if got := output.String(); !strings.Contains(got, `, "..."], envp=`) {
 		t.Fatalf("long argv not marked as truncated in trace %q", got)
+	}
+}
+
+func TestTraceArgvFullCap(t *testing.T) {
+	// 64 entries fill the list with no truncation, the next word is the NULL terminator
+	command := "exec /bin/true" + strings.Repeat(" arg", 63)
+
+	var output bytes.Buffer
+	code, err := trace([]string{"/bin/sh", "-c", command}, options{
+		filter: "trace=execve",
+		output: &output,
+	})
+	skipIfPtraceDenied(t, err)
+
+	if err != nil || code != 0 {
+		t.Fatalf("trace returned %d and %v", code, err)
+	}
+
+	got := output.String()
+	if strings.Contains(got, `"..."`) {
+		t.Fatalf("full argv marked as truncated in trace %q", got)
+	}
+	if !strings.Contains(got, `, "arg"], envp=`) {
+		t.Fatalf("missing last argv entry in trace %q", got)
 	}
 }
 
@@ -110,9 +162,7 @@ func TestTraceAttach(t *testing.T) {
 
 	var output bytes.Buffer
 	code, err := trace(nil, options{pid: cmd.Process.Pid, output: &output})
-	if errors.Is(err, syscall.EPERM) {
-		t.Skip("ptrace is unavailable")
-	}
+	skipIfPtraceDenied(t, err)
 
 	if err != nil || code != 5 {
 		t.Fatalf("trace returned %d and %v", code, err)
@@ -216,9 +266,7 @@ func TestSymbolicArgs(t *testing.T) {
 func TestTraceJSONLines(t *testing.T) {
 	var output bytes.Buffer
 	code, err := trace([]string{"/bin/true"}, options{json: true, output: &output})
-	if errors.Is(err, syscall.EPERM) {
-		t.Skip("ptrace is unavailable")
-	}
+	skipIfPtraceDenied(t, err)
 
 	if err != nil || code != 0 {
 		t.Fatalf("trace returned %d and %v", code, err)
@@ -287,14 +335,24 @@ func TestFormatJSONCallRepeatsNames(t *testing.T) {
 	}
 }
 
-func TestOpenFlagsSync(t *testing.T) {
+func TestOpenFlagBits(t *testing.T) {
 	for value, want := range map[uint64]string{
-		syscall.O_SYNC:  "O_RDONLY|O_SYNC",
-		syscall.O_DSYNC: "O_RDONLY|O_DSYNC",
+		syscall.O_RDONLY:                     "O_RDONLY",
+		syscall.O_RDONLY | syscall.O_CLOEXEC: "O_RDONLY|O_CLOEXEC",
+		syscall.O_WRONLY | syscall.O_CREAT:   "O_WRONLY|O_CREAT",
+		syscall.O_SYNC:                       "O_RDONLY|O_SYNC",
+		syscall.O_DSYNC:                      "O_RDONLY|O_DSYNC",
 	} {
-		got, ok := openFlags(value)
+		got, ok := bitNames(openFlagBits, value)
 		if !ok || got != want {
-			t.Fatalf("openFlags(%#x) = %q, %v, want %q", value, got, ok, want)
+			t.Fatalf("bitNames(%#x) = %q, %v, want %q", value, got, ok, want)
+		}
+	}
+
+	// both access mode bits set is invalid, even beside a known flag
+	for _, value := range []uint64{syscall.O_ACCMODE, syscall.O_ACCMODE | syscall.O_CLOEXEC} {
+		if got, ok := bitNames(openFlagBits, value); ok || got != "" {
+			t.Fatalf("invalid access mode %#x decoded to %q", value, got)
 		}
 	}
 }
