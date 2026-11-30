@@ -47,8 +47,9 @@ func trace(args []string, opts options) (int, error) {
 	defer runtime.UnlockOSThread()
 
 	pid := opts.pid
+	var cmd *exec.Cmd
 	if pid == 0 {
-		cmd := exec.Command(args[0], args[1:]...)
+		cmd = exec.Command(args[0], args[1:]...)
 		// a quiet tracee keeps its prints out of the trace
 		if opts.forward {
 			cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
@@ -81,6 +82,25 @@ func trace(args []string, opts options) (int, error) {
 		}
 	}()
 
+	// attach covers the whole thread group, not only the selected tid
+	var attached []int
+	if cmd == nil {
+		for _, tid := range threadIDs(threadGroup(pid)) {
+			if tid == pid {
+				continue
+			}
+			if err := syscall.PtraceAttach(tid); err != nil {
+				if errors.Is(err, syscall.ESRCH) {
+					// the thread exited before attach reached it
+					continue
+				}
+				return 1, fmt.Errorf("attach to thread %d: %w", tid, err)
+			}
+			tasks[tid] = &task{stopped: true}
+			attached = append(attached, tid)
+		}
+	}
+
 	var status syscall.WaitStatus
 	for {
 		_, err := syscall.Wait4(pid, &status, 0, nil)
@@ -102,6 +122,19 @@ func trace(args []string, opts options) (int, error) {
 		return 1, fmt.Errorf("unexpected initial wait status %v", status)
 	}
 
+	counts := map[string]totals{}
+	start := time.Now()
+
+	if cmd != nil {
+		// the launch stop is the exec trap, so report the exec call the kernel never shows us
+		if number := syscallNumberOf("execve"); number != 0 {
+			c := &call{number: number, name: "execve", paths: map[int]string{0: cmd.Path}, argv: cmd.Args, start: start}
+			if err := reportCall(opts, pid, c, 0, false, counts, start); err != nil {
+				return 1, err
+			}
+		}
+	}
+
 	tasks[pid].stopped = true
 	flags := syscall.PTRACE_O_TRACESYSGOOD | syscall.PTRACE_O_TRACEEXEC
 	if opts.follow {
@@ -117,8 +150,31 @@ func trace(args []string, opts options) (int, error) {
 	}
 	tasks[pid].stopped = false
 
-	counts := map[string]totals{}
-	start := time.Now()
+	// each attached thread waits in its own attach stop, resume them under the same flags
+	for _, tid := range attached {
+		var st syscall.WaitStatus
+		var err error
+		for {
+			_, err = syscall.Wait4(tid, &st, 0, nil)
+			if err != syscall.EINTR {
+				break
+			}
+		}
+		if err != nil || !st.Stopped() {
+			// the thread left the group before its attach stop could be reaped
+			delete(tasks, tid)
+			continue
+		}
+
+		if err := syscall.PtraceSetOptions(tid, flags); err != nil {
+			return 1, err
+		}
+		if err := syscall.PtraceSyscall(tid, 0); err != nil {
+			return 1, err
+		}
+		tasks[tid].stopped = false
+	}
+
 	rootCode := 0
 	for len(tasks) > 0 {
 		tid, err := syscall.Wait4(-1, &status, syscall.WALL, nil)
@@ -171,6 +227,21 @@ func trace(args []string, opts options) (int, error) {
 				tasks[int(child)] = &task{newborn: true}
 			}
 		case cause == syscall.PTRACE_EVENT_EXEC:
+			// a non leader thread execs under the leader tid and reports its old tid here
+			msg, err := syscall.PtraceGetEventMsg(tid)
+			if errors.Is(err, syscall.ESRCH) {
+				// the thread was killed before its exec event could be read
+				continue
+			}
+			if err != nil {
+				return 1, err
+			}
+			if old := tasks[int(msg)]; msg != 0 && int(msg) != tid && old != nil {
+				// move the pending execve call to the tid the kernel now reports
+				tasks[tid] = old
+				delete(tasks, int(msg))
+				t = old
+			}
 			// a successful execve reports this event in place of its syscall exit
 			if t.call != nil {
 				if err := reportCall(opts, tid, t.call, 0, false, counts, start); err != nil {
@@ -191,6 +262,11 @@ func trace(args []string, opts options) (int, error) {
 			}
 			if errno != 0 {
 				return 1, fmt.Errorf("read syscall information: %w", errno)
+			}
+
+			arch, ok := archMatches(info[:])
+			if !ok {
+				return 1, fmt.Errorf("tracee architecture %d does not match the tracer %d, mixed architecture tracing is not supported", arch, auditArchs[runtime.GOARCH])
 			}
 
 			switch info[0] {
@@ -285,6 +361,46 @@ func trace(args []string, opts options) (int, error) {
 	return rootCode, nil
 }
 
+// statusValue reads a numeric field from /proc/<pid>/status.
+func statusValue(pid int, key string) (int, bool) {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+	if err != nil {
+		return 0, false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		value, ok := strings.CutPrefix(line, key+":")
+		if !ok {
+			continue
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(value))
+		return n, err == nil
+	}
+	return 0, false
+}
+
+// threadGroup returns the leader tid for a thread, or the tid itself when /proc cannot say.
+func threadGroup(pid int) int {
+	if tgid, ok := statusValue(pid, "Tgid"); ok && tgid > 0 {
+		return tgid
+	}
+	return pid
+}
+
+// threadIDs lists the tids in a thread group, nil when /proc cannot say.
+func threadIDs(tgid int) []int {
+	entries, err := os.ReadDir(fmt.Sprintf("/proc/%d/task", tgid))
+	if err != nil {
+		return nil
+	}
+	tids := make([]int, 0, len(entries))
+	for _, entry := range entries {
+		if tid, err := strconv.Atoi(entry.Name()); err == nil {
+			tids = append(tids, tid)
+		}
+	}
+	return tids
+}
+
 func reportCall(opts options, tid int, c *call, result int64, failed bool, counts map[string]totals, start time.Time) error {
 	name := c.name
 	if name == "" {
@@ -322,7 +438,7 @@ func reportCall(opts options, tid int, c *call, result int64, failed bool, count
 	if opts.relative {
 		prefix += p.wrap(p.dim, time.Since(start).String()) + " "
 	}
-	_, err := fmt.Fprintln(opts.output, prefix+formatCallWith(p, tid, c, result, failed, opts.follow, opts.raw))
+	_, err := fmt.Fprintln(opts.output, prefix+formatCallWith(p, tid, c, result, failed, opts.follow, opts.raw, opts.multiline))
 	return err
 }
 
@@ -542,6 +658,40 @@ var bufferArgs = map[string]struct{ buf, count int }{
 	"pwrite64":  {1, 2},
 }
 
+// auditArchs maps each supported Go architecture to the AUDIT_ARCH value in GET_SYSCALL_INFO.
+// x32 programs share the amd64 audit value.
+var auditArchs = map[string]uint32{
+	"386":      0x40000003,
+	"amd64":    0xC000003E,
+	"arm":      0x40000028,
+	"arm64":    0xC00000B7,
+	"loong64":  0xC0000102,
+	"mips":     0x80000008,
+	"mipsle":   0x40000008,
+	"mips64":   0x80000008,
+	"mips64le": 0xC0000008,
+	"ppc64":    0x80000015,
+	"ppc64le":  0xC0000015,
+	"riscv64":  0xC00000F3,
+	"s390x":    0x80000016,
+}
+
+// archMatches reads the tracee architecture from a syscall info buffer and reports whether this tracer can decode it.
+func archMatches(info []byte) (uint32, bool) {
+	arch := binary.NativeEndian.Uint32(info[4:8])
+	return arch, arch == auditArchs[runtime.GOARCH]
+}
+
+// syscallNumberOf resolves a call name in the generated table, 0 when this architecture has no such call.
+func syscallNumberOf(name string) uint64 {
+	for number, n := range syscallNames {
+		if n == name {
+			return number
+		}
+	}
+	return 0
+}
+
 func syscallName(number uint64) string {
 	if name := syscallNames[number]; name != "" {
 		return name
@@ -570,10 +720,10 @@ func (p palette) argStyle(i int) string {
 }
 
 func formatCall(pid int, c *call, result int64, failed, showPID bool) string {
-	return formatCallWith(palette{}, pid, c, result, failed, showPID, false)
+	return formatCallWith(palette{}, pid, c, result, failed, showPID, false, false)
 }
 
-func formatCallWith(p palette, pid int, c *call, result int64, failed, showPID, raw bool) string {
+func formatCallWith(p palette, pid int, c *call, result int64, failed, showPID, raw, multiline bool) string {
 	name := c.name
 	if name == "" {
 		name = syscallName(c.number)
@@ -583,13 +733,24 @@ func formatCallWith(p palette, pid int, c *call, result int64, failed, showPID, 
 	for i := range args {
 		value := p.wrap(p.argStyle(i), args[i])
 		if names[i] != "" {
-			value = p.wrap(p.dim, names[i]+"=") + value
+			label := names[i] + "="
+			if multiline {
+				label = names[i] + " = "
+			}
+			value = p.wrap(p.dim, label) + value
 		}
 		args[i] = value
 	}
 
-	line := name + p.wrap(p.dim, "(") +
-		strings.Join(args, p.wrap(p.dim, ", ")) + p.wrap(p.dim, ")") + p.wrap(p.dim, " = ")
+	var line string
+	if multiline {
+		line = name + p.wrap(p.dim, "(") + "\n  " +
+			strings.Join(args, p.wrap(p.dim, ",")+"\n  ") + "\n" +
+			p.wrap(p.dim, ")") + p.wrap(p.dim, " = ")
+	} else {
+		line = name + p.wrap(p.dim, "(") +
+			strings.Join(args, p.wrap(p.dim, ", ")) + p.wrap(p.dim, ")") + p.wrap(p.dim, " = ")
+	}
 	text := fmt.Sprintf("%d", result)
 	style := p.ok
 	if failed {

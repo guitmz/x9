@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -60,6 +61,58 @@ func TestTraceSelfExec(t *testing.T) {
 
 	if !strings.Contains(output.String(), `"/dev/null"`) {
 		t.Fatalf("missing helper open in trace %q", output.String())
+	}
+}
+
+// TestTraceeExecHelper execs the test binary from a worker thread so the kernel reports the exec under a new leader tid.
+func TestTraceeExecHelper(t *testing.T) {
+	if os.Getenv("X9_TRACEE_EXEC") != "1" {
+		t.Skip("helper for TestTraceWorkerExec")
+	}
+
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// one P keeps the exec goroutine off the leader until the leader blocks
+	runtime.GOMAXPROCS(1)
+	go func() {
+		if err := syscall.Exec(self, []string{self, "-test.run=TestTraceeHelper"}, os.Environ()); err != nil {
+			os.Exit(1)
+		}
+	}()
+
+	// a blocking read parks the leader in the kernel so the goroutine execs from another thread
+	var fds [2]int
+	if err := syscall.Pipe2(fds[:], syscall.O_CLOEXEC); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = syscall.Close(fds[1]) }()
+	var buf [1]byte
+	_, _ = syscall.Read(fds[0], buf[:])
+}
+
+func TestTraceWorkerExec(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// the helper execs the test binary again, which runs the exit 7 helper
+	t.Setenv("X9_TRACEE_EXEC", "1")
+	t.Setenv("X9_TRACEE", "1")
+
+	var output bytes.Buffer
+	code, err := trace([]string{self, "-test.run=TestTraceeExecHelper"}, options{
+		filter: "trace=execve",
+		follow: true, // the Go tracee runs on runtime threads the tracer must follow
+		output: &output,
+	})
+	skipIfPtraceDenied(t, err)
+
+	if err != nil || code != 7 {
+		t.Fatalf("trace returned %d and %v, output %q", code, err, output.String())
 	}
 }
 
@@ -150,7 +203,7 @@ func TestRawArgValues(t *testing.T) {
 
 func TestRawError(t *testing.T) {
 	c := &call{number: 9999, args: [6]uint64{1, 2}}
-	got := formatCallWith(palette{}, 1, c, -2, true, false, true)
+	got := formatCallWith(palette{}, 1, c, -2, true, false, true, false)
 	want := "syscall_9999(0x1, 0x2, 0x0, 0x0, 0x0, 0x0) = -2"
 	if got != want {
 		t.Fatalf("got %q, want %q", got, want)
