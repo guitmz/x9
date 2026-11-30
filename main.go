@@ -9,30 +9,37 @@ import (
 )
 
 type options struct {
-	pid      int
-	follow   bool
-	forward  bool
-	failed   bool
-	passing  bool
-	raw      bool
-	numbers  bool
-	relative bool
-	summary  bool
-	json     bool
-	filter   string
-	output   io.Writer
-	colour   bool
+	pid       int
+	follow    bool
+	forward   bool
+	failed    bool
+	passing   bool
+	raw       bool
+	multiline bool
+	numbers   bool
+	relative  bool
+	summary   bool
+	json      bool
+	filter    string
+	output    io.Writer
+	colour    bool
+	version   bool
 }
+
+// version is overridden at build time with -ldflags "-X main.version=..."
+var version = "dev"
 
 func main() {
 	var opts options
 	var output string
 	flag.IntVar(&opts.pid, "p", 0, "attach to a process")
+	flag.BoolVar(&opts.version, "V", false, "print version and exit")
 	flag.BoolVar(&opts.follow, "f", false, "follow child processes")
 	flag.BoolVar(&opts.forward, "F", false, "forward traced process stdio to the terminal")
 	flag.BoolVar(&opts.failed, "Z", false, "show failed calls")
 	flag.BoolVar(&opts.passing, "z", false, "show passing calls")
 	flag.BoolVar(&opts.raw, "R", false, "show raw hex values")
+	flag.BoolVar(&opts.multiline, "m", false, "print one argument per line")
 	flag.BoolVar(&opts.numbers, "N", false, "prefix calls with the syscall number")
 	flag.BoolVar(&opts.relative, "r", false, "prefix calls with time since start")
 	flag.BoolVar(&opts.summary, "c", false, "show syscall counts and total time")
@@ -44,6 +51,11 @@ func main() {
 		flag.PrintDefaults()
 	}
 	flag.Parse()
+
+	if opts.version {
+		fmt.Printf("x9 version %s\n", version)
+		os.Exit(0)
+	}
 
 	args := flag.Args()
 	if (opts.pid > 0) == (len(args) > 0) || opts.pid < 0 {

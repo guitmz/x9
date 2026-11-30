@@ -4,12 +4,18 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
+	"os"
 	"os/exec"
 	"regexp"
+	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func TestTraceCommand(t *testing.T) {
@@ -87,6 +93,24 @@ func TestTraceSummaryDuration(t *testing.T) {
 	}
 }
 
+func TestTraceInitialExec(t *testing.T) {
+	var output bytes.Buffer
+	code, err := trace([]string{"/bin/true"}, options{
+		filter: "trace=execve",
+		output: &output,
+	})
+	skipIfPtraceDenied(t, err)
+
+	if err != nil || code != 0 {
+		t.Fatalf("trace returned %d and %v", code, err)
+	}
+
+	line := strings.TrimSuffix(output.String(), "\n")
+	if !strings.HasPrefix(line, `execve(filename="/bin/true", argv=["/bin/true"`) || !strings.HasSuffix(line, ") = 0") {
+		t.Fatalf("unexpected initial exec in trace %q", output.String())
+	}
+}
+
 func TestTraceExecResult(t *testing.T) {
 	var output bytes.Buffer
 	code, err := trace([]string{"/bin/sh", "-c", "exec /bin/true"}, options{
@@ -99,8 +123,9 @@ func TestTraceExecResult(t *testing.T) {
 		t.Fatalf("trace returned %d and %v", code, err)
 	}
 
+	// the launch exec and the shell exec both report
 	got := output.String()
-	if strings.Count(got, "execve(") != 1 || !strings.Contains(got, ") = 0\n") {
+	if strings.Count(got, "execve(") != 2 || !strings.Contains(got, ") = 0\n") {
 		t.Fatalf("unexpected exec result in trace %q", got)
 	}
 
@@ -110,7 +135,7 @@ func TestTraceExecResult(t *testing.T) {
 }
 
 func TestTraceArgvTruncation(t *testing.T) {
-	// the initial exec is not traced, so the shell must exec a long argv itself
+	// the launch call has a short argv, so the shell must exec a long argv itself
 	command := "exec /bin/true" + strings.Repeat(" arg", 70)
 
 	var output bytes.Buffer
@@ -173,6 +198,107 @@ func TestTraceAttach(t *testing.T) {
 	}
 }
 
+// TestTraceeThreadHelper parks two worker threads on a pipe read while the leader sleeps, so attach meets a thread group.
+func TestTraceeThreadHelper(t *testing.T) {
+	if os.Getenv("X9_TRACEE_THREADS") != "1" {
+		t.Skip("helper for TestTraceAttachThreads")
+	}
+
+	// keep the leader on this goroutine so its exit status is the process status
+	runtime.LockOSThread()
+
+	var fds [2]int
+	if err := syscall.Pipe2(fds[:], 0); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			// the blocking read keeps this goroutine on its own OS thread
+			var buf [1]byte
+			_, _ = syscall.Read(fds[0], buf[:])
+			// a fresh call after attach names this thread in the trace
+			_ = syscall.Getpid()
+		}()
+	}
+
+	time.Sleep(3 * time.Second)
+	_ = syscall.Close(fds[1])
+	wg.Wait()
+	os.Exit(7)
+}
+
+// blockedReaders counts tasks of pid waiting in read, syscall 0 on amd64.
+func blockedReaders(pid int) int {
+	dir := "/proc/" + strconv.Itoa(pid) + "/task"
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+
+	count := 0
+	for _, entry := range entries {
+		data, err := os.ReadFile(dir + "/" + entry.Name() + "/syscall")
+		if err != nil {
+			continue
+		}
+		if strings.HasPrefix(string(data), "0 ") {
+			count++
+		}
+	}
+	return count
+}
+
+func TestTraceAttachThreads(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command(self, "-test.run=TestTraceeThreadHelper")
+	cmd.Env = append(os.Environ(), "X9_TRACEE_THREADS=1")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start tracee: %v", err)
+	}
+	defer func() { _ = cmd.Wait() }()
+
+	// wait for two real threads, so attaching meets every one of them
+	pid := cmd.Process.Pid
+	deadline := time.Now().Add(2 * time.Second)
+	for blockedReaders(pid) < 2 {
+		if time.Now().After(deadline) {
+			t.Skip("tracee did not start two blocked threads")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	var output bytes.Buffer
+	code, err := trace(nil, options{pid: pid, json: true, filter: "trace=close,getpid", output: &output})
+	skipIfPtraceDenied(t, err)
+
+	if err != nil || code != 7 {
+		t.Fatalf("trace returned %d and %v, output %q", code, err, output.String())
+	}
+
+	tids := map[int]bool{}
+	for _, line := range strings.Split(strings.TrimSuffix(output.String(), "\n"), "\n") {
+		if line == "" {
+			continue
+		}
+		var got jsonCall
+		if err := json.Unmarshal([]byte(line), &got); err != nil {
+			t.Fatalf("decode line %q: %v", line, err)
+		}
+		tids[got.PID] = true
+	}
+	if len(tids) < 2 {
+		t.Fatalf("attach traced %d threads, want at least 2, output %q", len(tids), output.String())
+	}
+}
+
 func TestFormatCallArgv(t *testing.T) {
 	c := &call{number: 322, args: [6]uint64{1, 2, 0xdead}, paths: map[int]string{1: "/bin/true"}, argv: []string{"/bin/true", "--", "flag"}}
 	got := formatCall(42, c, 0, false, false)
@@ -207,7 +333,7 @@ func TestFormatCallArgvFallback(t *testing.T) {
 func TestFormatCallPalette(t *testing.T) {
 	c := &call{number: 257, args: [6]uint64{1, 2}, paths: map[int]string{1: "/missing"}}
 	p := palette{dim: "<dim>", args: [3]string{"<a0>", "<a1>", "<a2>"}, ok: "<ok>", err: "<err>"}
-	got := formatCallWith(p, 42, c, -2, true, true, false)
+	got := formatCallWith(p, 42, c, -2, true, true, false, false)
 	want := `<dim>[42]` + reset + ` openat` + `<dim>(` + reset +
 		`<dim>dfd=` + reset + `<a0>0x1` + reset + `<dim>, ` + reset +
 		`<dim>filename=` + reset + `<a1>"/missing"` + reset + `<dim>, ` + reset +
@@ -219,12 +345,33 @@ func TestFormatCallPalette(t *testing.T) {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 
-	if plain := formatCallWith(palette{}, 42, c, -2, true, true, false); plain != formatCall(42, c, -2, true, true) {
+	if plain := formatCallWith(palette{}, 42, c, -2, true, true, false, false); plain != formatCall(42, c, -2, true, true) {
 		t.Fatalf("plain palette changed output %q", plain)
 	}
 
-	if success := formatCallWith(p, 42, &call{number: 257, args: [6]uint64{}}, 0, false, false, false); !strings.Contains(success, "= "+reset+"<ok>0"+reset) {
+	if success := formatCallWith(p, 42, &call{number: 257, args: [6]uint64{}}, 0, false, false, false, false); !strings.Contains(success, "= "+reset+"<ok>0"+reset) {
 		t.Fatalf("success not marked green %q", success)
+	}
+}
+
+func TestFormatCallMultiline(t *testing.T) {
+	c := &call{number: 257, args: [6]uint64{0xffffffffffffff9c, 0x1, syscall.O_RDONLY | syscall.O_CLOEXEC}, paths: map[int]string{1: "/etc/ld.so.cache"}}
+	want := "openat(\n" +
+		"    dfd = AT_FDCWD,\n" +
+		"    filename = \"/etc/ld.so.cache\",\n" +
+		"    flags = O_RDONLY|O_CLOEXEC,\n" +
+		"    mode = 0x0,\n" +
+		"    0x0,\n" +
+		"    0x0\n" +
+		"  ) = 3"
+	if got := formatCallWith(palette{}, 42, c, 3, false, false, false, true); got != want {
+		t.Fatalf("multiline got %q, want %q", got, want)
+	}
+
+	// the single line form stays unchanged when the flag is off
+	single := `openat(dfd=AT_FDCWD, filename="/etc/ld.so.cache", flags=O_RDONLY|O_CLOEXEC, mode=0x0, 0x0, 0x0) = 3`
+	if got := formatCallWith(palette{}, 42, c, 3, false, false, false, false); got != single {
+		t.Fatalf("single line got %q, want %q", got, single)
 	}
 }
 
@@ -411,5 +558,18 @@ func TestFormatCallBuffer(t *testing.T) {
 	wantJSON := `{"pid":42,"syscall":"write","args":[{"name":"fd","value":"0x1"},{"name":"buf","value":"\"hi\\n\""},{"name":"count","value":"0x3"},{"name":"arg3","value":"0x0"},{"name":"arg4","value":"0x0"},{"name":"arg5","value":"0x0"}],"result":3}`
 	if string(data) != wantJSON {
 		t.Fatalf("got %s, want %s", data, wantJSON)
+	}
+}
+
+func TestArchMatches(t *testing.T) {
+	info := make([]byte, 8)
+	binary.NativeEndian.PutUint32(info[4:8], 0xC000003E)
+	if arch, ok := archMatches(info); !ok || arch != 0xC000003E {
+		t.Fatalf("amd64 arch rejected as %#x, %v", arch, ok)
+	}
+
+	binary.NativeEndian.PutUint32(info[4:8], 0x40000003)
+	if arch, ok := archMatches(info); ok || arch != 0x40000003 {
+		t.Fatalf("i386 arch accepted as %#x, %v", arch, ok)
 	}
 }
