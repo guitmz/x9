@@ -9,13 +9,18 @@ import (
 )
 
 type options struct {
-	pid     int
-	follow  bool
-	failed  bool
-	summary bool
-	filter  string
-	output  io.Writer
-	colour  bool
+	pid      int
+	follow   bool
+	failed   bool
+	passing  bool
+	raw      bool
+	numbers  bool
+	relative bool
+	summary  bool
+	json     bool
+	filter   string
+	output   io.Writer
+	colour   bool
 }
 
 func main() {
@@ -24,7 +29,12 @@ func main() {
 	flag.IntVar(&opts.pid, "p", 0, "attach to a process")
 	flag.BoolVar(&opts.follow, "f", false, "follow child processes")
 	flag.BoolVar(&opts.failed, "Z", false, "show failed calls")
-	flag.BoolVar(&opts.summary, "c", false, "show syscall counts")
+	flag.BoolVar(&opts.passing, "z", false, "show passing calls")
+	flag.BoolVar(&opts.raw, "R", false, "show raw hex values")
+	flag.BoolVar(&opts.numbers, "N", false, "prefix calls with the syscall number")
+	flag.BoolVar(&opts.relative, "r", false, "prefix calls with time since start")
+	flag.BoolVar(&opts.summary, "c", false, "show syscall counts and total time")
+	flag.BoolVar(&opts.json, "j", false, "print calls as JSON lines")
 	flag.StringVar(&opts.filter, "e", "", "show named calls such as trace=openat,close")
 	flag.StringVar(&output, "o", "", "write trace to a file")
 	flag.Usage = func() {
@@ -44,7 +54,7 @@ func main() {
 		os.Exit(2)
 	}
 
-	opts.output = os.Stderr
+	opts.output = defaultOutput(opts.json)
 	if output != "" {
 		file, err := os.Create(output)
 		if err != nil {
@@ -54,7 +64,8 @@ func main() {
 		opts.output = file
 	}
 
-	opts.colour = colourEnabled(opts.output)
+	// escape codes would break machine parsing of JSON lines
+	opts.colour = !opts.json && colourEnabled(opts.output)
 	code, err := trace(args, opts)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -68,6 +79,14 @@ func main() {
 		}
 	}
 	os.Exit(code)
+}
+
+// json goes to stdout so it can be piped, text keeps the strace convention
+func defaultOutput(asJSON bool) io.Writer {
+	if asJSON {
+		return os.Stdout
+	}
+	return os.Stderr
 }
 
 func colourEnabled(w io.Writer) bool {
