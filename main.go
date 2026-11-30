@@ -11,6 +11,7 @@ import (
 type options struct {
 	pid      int
 	follow   bool
+	forward  bool
 	failed   bool
 	passing  bool
 	raw      bool
@@ -28,6 +29,7 @@ func main() {
 	var output string
 	flag.IntVar(&opts.pid, "p", 0, "attach to a process")
 	flag.BoolVar(&opts.follow, "f", false, "follow child processes")
+	flag.BoolVar(&opts.forward, "F", false, "forward traced process stdio to the terminal")
 	flag.BoolVar(&opts.failed, "Z", false, "show failed calls")
 	flag.BoolVar(&opts.passing, "z", false, "show passing calls")
 	flag.BoolVar(&opts.raw, "R", false, "show raw hex values")

@@ -6,12 +6,20 @@ import (
 	"bytes"
 	"errors"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 )
+
+// skipIfPtraceDenied skips a live trace when the kernel or a policy denies ptrace.
+func skipIfPtraceDenied(t *testing.T, err error) {
+	if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
+		t.Skip("ptrace is unavailable")
+	}
+}
 
 // TestTraceeHelper runs inside the traced test binary so tracer and tracee share bitness.
 func TestTraceeHelper(t *testing.T) {
@@ -44,9 +52,7 @@ func TestTraceSelfExec(t *testing.T) {
 		follow: true, // the Go tracee runs on runtime threads the tracer must follow
 		output: &output,
 	})
-	if errors.Is(err, syscall.EPERM) {
-		t.Skip("ptrace is unavailable")
-	}
+	skipIfPtraceDenied(t, err)
 
 	if err != nil || code != 7 {
 		t.Fatalf("trace returned %d and %v", code, err)
@@ -79,8 +85,8 @@ func TestDecodeTablesIgnoreUnknownSyscall(t *testing.T) {
 	if _, ok := dirfdArgs[name]; ok {
 		t.Fatalf("dirfd arguments for %s", name)
 	}
-	if _, ok := openFlagArgs[name]; ok {
-		t.Fatalf("open flags for %s", name)
+	if _, ok := argDecodes[name]; ok {
+		t.Fatalf("argument decodes for %s", name)
 	}
 	if got, ok := symbolicArg(name, 0, 0xffffffffffffff9c); ok || got != "" {
 		t.Fatalf("symbolic value %q for %s", got, name)
@@ -195,6 +201,58 @@ func TestReportCallFilters(t *testing.T) {
 	}
 	if len(counts) != 0 {
 		t.Fatalf("filtered failed call counted %v", counts)
+	}
+}
+
+func TestReportCallPrefixes(t *testing.T) {
+	c := &call{number: 9999}
+	now := time.Now()
+	run := func(opts options) string {
+		var out bytes.Buffer
+		opts.output = &out
+		if err := reportCall(opts, 42, c, 0, false, map[string]totals{}, now); err != nil {
+			t.Fatal(err)
+		}
+		return out.String()
+	}
+
+	plain := run(options{numbers: true, relative: true, follow: true})
+	if want := regexp.MustCompile(`^9999 [^\x1b ]+ \[42\] syscall_9999\(`); !want.MatchString(plain) {
+		t.Fatalf("plain prefixes got %q", plain)
+	}
+	if strings.Contains(plain, "\x1b") {
+		t.Fatalf("plain text carries escape codes %q", plain)
+	}
+
+	coloured := run(options{numbers: true, relative: true, follow: true, colour: true})
+	if want := regexp.MustCompile(`^\x1b\[2m9999\x1b\[0m \x1b\[2m[^\x1b ]+\x1b\[0m \x1b\[2m\[42\]\x1b\[0m syscall_9999\x1b\[2m\(`); !want.MatchString(coloured) {
+		t.Fatalf("coloured prefixes got %q", coloured)
+	}
+}
+
+func TestPreviewCount(t *testing.T) {
+	read := &call{name: "read", args: [6]uint64{0, 0xdead, 100}}
+	for _, tc := range []struct {
+		name   string
+		c      *call
+		result int64
+		want   int64
+		marker bool
+	}{
+		{"read result zero", read, 0, 0, false},
+		{"read result negative", read, -1, 0, false},
+		{"read short", read, 8, 8, false},
+		{"read over cap", read, 100, previewSize, true},
+		{"write claim", &call{name: "write", args: [6]uint64{1, 0xdead, 5}}, 5, 5, false},
+		{"write zero", &call{name: "write", args: [6]uint64{1, 0xdead}}, 0, 0, false},
+		{"write over cap", &call{name: "write", args: [6]uint64{1, 0xdead, 100}}, 100, previewSize, true},
+		{"write negative", &call{name: "write", args: [6]uint64{1, 0xdead, ^uint64(0)}}, 0, 0, false},
+		{"not a buffer call", &call{name: "close"}, 0, 0, false},
+	} {
+		got, marker := previewCount(tc.c, tc.result)
+		if got != tc.want || marker != tc.marker {
+			t.Fatalf("%s got %d, %v, want %d, %v", tc.name, got, marker, tc.want, tc.marker)
+		}
 	}
 }
 

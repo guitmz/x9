@@ -49,10 +49,13 @@ func trace(args []string, opts options) (int, error) {
 	pid := opts.pid
 	if pid == 0 {
 		cmd := exec.Command(args[0], args[1:]...)
-		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-		// keep tracee prints out of the JSON stream on stdout
-		if opts.json && opts.output == os.Stdout {
-			cmd.Stdout = os.Stderr
+		// a quiet tracee keeps its prints out of the trace
+		if opts.forward {
+			cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+			// keep tracee prints out of the JSON stream on stdout
+			if opts.json && opts.output == os.Stdout {
+				cmd.Stdout = os.Stderr
+			}
 		}
 		cmd.SysProcAttr = &syscall.SysProcAttr{Ptrace: true}
 		if err := cmd.Start(); err != nil {
