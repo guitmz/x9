@@ -402,31 +402,71 @@ func wordValue(word []byte) uint64 {
 	return binary.NativeEndian.Uint64(word)
 }
 
+// peekWords reads up to max bytes from a tracee in pointer sized words and stops at the first unreadable word.
+// When stopAtNUL is set it also stops after the first zero byte.
+func peekWords(pid int, addr uintptr, max int64, stopAtNUL bool) []byte {
+	data := make([]byte, 0, max)
+	for int64(len(data)) < max {
+		var word [wordSize]byte
+		n, err := syscall.PtracePeekData(pid, addr+uintptr(len(data)), word[:])
+		if err != nil || n <= 0 {
+			break
+		}
+		chunk := word[:int(min(int64(n), max-int64(len(data))))]
+		if stopAtNUL {
+			for i, b := range chunk {
+				if b == 0 {
+					return append(data, chunk[:i+1]...)
+				}
+			}
+		}
+		data = append(data, chunk...)
+	}
+	return data
+}
+
 func readString(pid int, addr uint64) string {
 	if addr == 0 {
 		return ""
 	}
 
-	var data []byte
-	for len(data) < 256 {
-		var word [wordSize]byte
-		n, err := syscall.PtracePeekData(pid, uintptr(addr)+uintptr(len(data)), word[:])
-		if err != nil || n == 0 {
-			return string(data)
-		}
-
-		for _, b := range word[:n] {
-			if b == 0 {
-				return string(data)
-			}
-			data = append(data, b)
+	data := peekWords(pid, uintptr(addr), 256, true)
+	for i, b := range data {
+		if b == 0 {
+			return string(data[:i])
 		}
 	}
-	return string(data) + "..."
+	if len(data) == 256 {
+		return string(data) + "..."
+	}
+	return string(data)
 }
 
 // previewSize caps the bytes shown for a read or write buffer.
 const previewSize = 16
+
+// previewCount returns the bytes to preview and whether the count outgrew the cap.
+func previewCount(c *call, result int64) (int64, bool) {
+	spec, ok := bufferArgs[c.name]
+	if !ok {
+		return 0, false
+	}
+	count := int64(c.args[spec.count])
+	switch c.name {
+	case "read", "pread64", "getrandom":
+		if result <= 0 {
+			return 0, false
+		}
+		count = result
+	}
+	if count <= 0 {
+		return 0, false
+	}
+	if count > previewSize {
+		return previewSize, true
+	}
+	return count, false
+}
 
 // decodeBuffer renders a short preview of the buffer a call moved.
 func decodeBuffer(pid int, c *call, result int64) string {
@@ -434,20 +474,12 @@ func decodeBuffer(pid int, c *call, result int64) string {
 	if !ok {
 		return ""
 	}
-	count := int64(c.args[spec.count])
-	switch c.name {
-	case "read", "pread64", "getrandom":
-		if result <= 0 {
-			return ""
-		}
-		count = result
-	}
-	if count <= 0 {
+	count, marker := previewCount(c, result)
+	if count == 0 {
 		return ""
 	}
-	data := readBytes(pid, c.args[spec.buf], min(count, previewSize))
-	preview := fmt.Sprintf("%q", data)
-	if count > previewSize {
+	preview := fmt.Sprintf("%q", readBytes(pid, c.args[spec.buf], count))
+	if marker {
 		preview += "..."
 	}
 	return preview
@@ -455,17 +487,7 @@ func decodeBuffer(pid int, c *call, result int64) string {
 
 // readBytes reads up to n bytes from a tracee and stops at the first unreadable word.
 func readBytes(pid int, addr uint64, n int64) []byte {
-	data := make([]byte, 0, int(n))
-	for int64(len(data)) < n {
-		var word [wordSize]byte
-		got, err := syscall.PtracePeekData(pid, uintptr(addr)+uintptr(len(data)), word[:])
-		if err != nil || got <= 0 {
-			break
-		}
-		remaining := n - int64(len(data))
-		data = append(data, word[:int(min(int64(got), remaining))]...)
-	}
-	return data
+	return peekWords(pid, uintptr(addr), n, false)
 }
 
 func readStrings(pid int, addr uint64) []string {
@@ -475,20 +497,23 @@ func readStrings(pid int, addr uint64) []string {
 
 	list := make([]string, 0, 8)
 	for i := 0; i < 64; i++ {
-		var word [wordSize]byte
-		n, err := syscall.PtracePeekData(pid, uintptr(addr)+uintptr(i)*wordSize, word[:])
-		if err != nil || n != len(word) {
+		word := peekWords(pid, uintptr(addr)+uintptr(i)*wordSize, int64(wordSize), false)
+		if len(word) != int(wordSize) {
 			if i == 0 {
 				return nil
 			}
 			break
 		}
 
-		ptr := wordValue(word[:])
+		ptr := wordValue(word)
 		if ptr == 0 {
 			return list
 		}
 		list = append(list, readString(pid, ptr))
+	}
+	// a full list is only marked when the next word is not the NULL terminator
+	if word := peekWords(pid, uintptr(addr)+64*wordSize, int64(wordSize), false); len(word) == int(wordSize) && wordValue(word) == 0 {
+		return list
 	}
 	return append(list, "...")
 }
