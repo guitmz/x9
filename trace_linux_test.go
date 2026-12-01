@@ -22,7 +22,7 @@ import (
 // TestMain handles the hidden launch marker when the test binary is the tracee.
 func TestMain(m *testing.M) {
 	if len(os.Args) > 2 && os.Args[1] == "__launch" {
-		launch(os.Args[2:])
+		launch(os.Args[2], os.Args[3:])
 	}
 	os.Exit(m.Run())
 }

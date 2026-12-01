@@ -44,13 +44,13 @@ type totals struct {
 	duration      time.Duration
 }
 
-// launch runs in the hidden child. It stops itself so the tracer can seize it, then execs the command.
-func launch(args []string) {
+// launch runs in the hidden child. It stops itself so the tracer can seize it, then execs the resolved path.
+func launch(path string, args []string) {
 	if err := syscall.Kill(os.Getpid(), syscall.SIGSTOP); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	if err := syscall.Exec(args[0], args, os.Environ()); err != nil {
+	if err := syscall.Exec(path, args, os.Environ()); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
@@ -81,12 +81,17 @@ func trace(args []string, opts options) (int, error) {
 	pid := opts.pid
 	var cmd *exec.Cmd
 	if pid == 0 {
+		// the launcher execs the resolved path while the typed name stays in the reported argv
+		path, err := exec.LookPath(args[0])
+		if err != nil {
+			return 1, err
+		}
 		self, err := os.Executable()
 		if err != nil {
 			return 1, err
 		}
 		// the launcher stops itself so the tracer can seize it before exec
-		cmd = exec.Command(self, append([]string{"__launch"}, args...)...)
+		cmd = exec.Command(self, append([]string{"__launch", path}, args...)...)
 		// a quiet tracee keeps its prints out of the trace
 		if opts.forward {
 			cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
@@ -106,6 +111,8 @@ func trace(args []string, opts options) (int, error) {
 	}
 
 	tasks := map[int]*task{pid: {}}
+	// the root exit status comes from the thread group leader, which is the launched pid in launch mode
+	rootTID := pid
 	// shortcut: entries stay for the trace lifetime, clear them if a long follow trace of a forking server ever matters
 	dead := map[int]bool{}
 	defer func() {
@@ -169,6 +176,7 @@ func trace(args []string, opts options) (int, error) {
 		// seize and interrupt every thread, then repeat until a pass finds no new tid.
 		// stopped threads cannot create another, so an empty pass means the group converged
 		tgid := threadGroup(pid)
+		rootTID = tgid
 		seized := map[int]bool{}
 		for {
 			var added []int
@@ -218,6 +226,11 @@ func trace(args []string, opts options) (int, error) {
 			}
 		}
 
+		// a vanished pid leaves no task to seize, so name it instead of tracing nothing
+		if len(seized) == 0 {
+			return 1, fmt.Errorf("attach to %d: no such process", pid)
+		}
+
 		// every thread is stopped now, resume them under the options set at seize
 		for tid, t := range tasks {
 			if err := syscall.PtraceSyscall(tid, 0); err != nil && !errors.Is(err, syscall.ESRCH) {
@@ -249,7 +262,7 @@ func trace(args []string, opts options) (int, error) {
 		}
 
 		if status.Exited() || status.Signaled() {
-			if tid == pid {
+			if tid == rootTID {
 				rootCode = exitCode(status)
 			}
 			dead[tid] = true

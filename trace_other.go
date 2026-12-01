@@ -2,11 +2,20 @@
 
 package main
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+	"os"
+)
+
+var errLinuxOnly = errors.New("tracing requires Linux")
 
 func trace(_ []string, _ options) (int, error) {
-	return 1, errors.New("tracing currently requires Linux on amd64")
+	return 1, errLinuxOnly
 }
 
-// launch never runs off Linux, trace reports the limit there.
-func launch(_ []string) {}
+// launch never runs off Linux, report the limit instead of falling through to flag parsing.
+func launch(_ string, _ []string) {
+	fmt.Fprintln(os.Stderr, errLinuxOnly)
+	os.Exit(1)
+}
