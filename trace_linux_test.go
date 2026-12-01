@@ -506,9 +506,12 @@ func TestPreviewCount(t *testing.T) {
 		{"write negative", &call{name: "write", args: [6]uint64{1, 0xdead, ^uint64(0)}}, 0, 0, false},
 		{"not a buffer call", &call{name: "close"}, 0, 0, false},
 	} {
-		got, marker := previewCount(tc.c, tc.result)
+		spec, got, marker := previewCount(tc.c, tc.result)
 		if got != tc.want || marker != tc.marker {
 			t.Fatalf("%s got %d, %v, want %d, %v", tc.name, got, marker, tc.want, tc.marker)
+		}
+		if want, ok := bufferArgs[tc.c.name]; ok && spec != want {
+			t.Fatalf("%s spec got %+v, want %+v", tc.name, spec, want)
 		}
 	}
 }

@@ -86,6 +86,7 @@ func TestTraceQuietByDefault(t *testing.T) {
 		}
 		wrote = wrote || strings.Contains(line, `buf="hi\n"`)
 	}
+
 	if !wrote {
 		t.Fatalf("missing write buffer in trace %q", output.String())
 	}
@@ -224,6 +225,7 @@ func TestTraceArgvFullCap(t *testing.T) {
 	if strings.Contains(got, `"..."`) {
 		t.Fatalf("full argv marked as truncated in trace %q", got)
 	}
+
 	if !strings.Contains(got, `, "arg"], envp=`) {
 		t.Fatalf("missing last argv entry in trace %q", got)
 	}
@@ -244,6 +246,7 @@ func TestTraceAttachDeadPID(t *testing.T) {
 	if err == nil || code != 1 {
 		t.Fatalf("trace returned %d and %v, want a dead pid error", code, err)
 	}
+
 	message := err.Error()
 	if !strings.Contains(message, strconv.Itoa(pid)) || !strings.Contains(message, "no such process") {
 		t.Fatalf("unclear dead pid error %q for pid %d", message, pid)
@@ -360,12 +363,14 @@ func TestTraceAttachThreads(t *testing.T) {
 		if line == "" {
 			continue
 		}
+
 		var got jsonCall
 		if err := json.Unmarshal([]byte(line), &got); err != nil {
 			t.Fatalf("decode line %q: %v", line, err)
 		}
 		tids[got.PID] = true
 	}
+
 	if len(tids) < 2 {
 		t.Fatalf("attach traced %d threads, want at least 2, output %q", len(tids), output.String())
 	}
@@ -501,6 +506,7 @@ func TestTraceJSONLines(t *testing.T) {
 		if err := json.Unmarshal([]byte(line), &got); err != nil {
 			t.Fatalf("decode line %q: %v", line, err)
 		}
+
 		if got.Syscall == "openat" && got.Args[0].Value == "AT_FDCWD" {
 			openat = true
 		}
@@ -527,6 +533,7 @@ func TestFormatJSONCall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	if strings.Contains(string(ok), `"error"`) {
 		t.Fatalf("unexpected error field in %s", ok)
 	}
@@ -539,6 +546,7 @@ func TestFormatJSONCallRepeatsNames(t *testing.T) {
 	if len(got.Args) != 6 {
 		t.Fatalf("got %d args, want 6", len(got.Args))
 	}
+
 	want := []jsonArg{
 		{Name: "option", Value: "0x1"},
 		{Name: "arg2", Value: "0x2"},
@@ -547,6 +555,7 @@ func TestFormatJSONCallRepeatsNames(t *testing.T) {
 		{Name: "arg5", Value: "0x5"},
 		{Name: "arg5", Value: "0x6"},
 	}
+
 	for i := range want {
 		if got.Args[i] != want[i] {
 			t.Fatalf("arg %d is %+v, want %+v", i, got.Args[i], want[i])
@@ -592,6 +601,7 @@ func TestFlagDecoders(t *testing.T) {
 		{"arch_prctl", 0, 0x1001, "ARCH_SET_GS"},
 		{"arch_prctl", 0, 0x1003, "ARCH_GET_FS"},
 	}
+
 	for _, tc := range known {
 		got, ok := symbolicArg(tc.name, tc.index, tc.value)
 		if !ok || got != tc.want {
@@ -627,6 +637,7 @@ func TestFormatCallBuffer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	wantJSON := `{"pid":42,"syscall":"write","args":[{"name":"fd","value":"0x1"},{"name":"buf","value":"\"hi\\n\""},{"name":"count","value":"0x3"},{"name":"arg3","value":"0x0"},{"name":"arg4","value":"0x0"},{"name":"arg5","value":"0x0"}],"result":3}`
 	if string(data) != wantJSON {
 		t.Fatalf("got %s, want %s", data, wantJSON)
