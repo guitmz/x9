@@ -3,6 +3,7 @@
 package main
 
 import (
+	"runtime"
 	"strings"
 	"syscall"
 )
@@ -11,7 +12,7 @@ import (
 const atFDCWD = -100
 
 var dirfdArgs = map[string][]int{
-	"openat": {0}, "mkdirat": {0}, "mknodat": {0}, "fchownat": {0}, "newfstatat": {0}, "unlinkat": {0},
+	"openat": {0}, "fstatat64": {0}, "mkdirat": {0}, "mknodat": {0}, "fchownat": {0}, "newfstatat": {0}, "unlinkat": {0},
 	"renameat": {0, 2}, "linkat": {0, 2}, "symlinkat": {1}, "readlinkat": {0}, "fchmodat": {0},
 	"faccessat": {0}, "utimensat": {0}, "fanotify_mark": {3}, "name_to_handle_at": {0}, "execveat": {0},
 	"statx": {0}, "openat2": {0},
@@ -142,15 +143,23 @@ type argDecode struct {
 	values map[uint64]string
 }
 
-// argument indexes are from the amd64 layout, s390x places clone flags at index 1
+// argument indexes are from the amd64 layout
 var argDecodes = map[string][]argDecode{
 	"open":       {{1, openFlagBits, nil}},
 	"openat":     {{2, openFlagBits, nil}},
 	"mmap":       {{2, protBits, nil}, {3, mmapFlagBits, nil}},
+	"mmap2":      {{2, protBits, nil}, {3, mmapFlagBits, nil}},
 	"clone":      {{0, cloneBits, nil}},
 	"wait4":      {{2, waitBits, nil}},
 	"fcntl":      {{1, nil, fcntlCmds}},
 	"arch_prctl": {{0, nil, archPrctlCodes}},
+}
+
+// s390x passes the stack first and the clone flags second
+func init() {
+	if runtime.GOARCH == "s390x" {
+		argDecodes["clone"] = []argDecode{{1, cloneBits, nil}}
+	}
 }
 
 // symbolicArg names the working directory for dirfd arguments and decodes flag words.

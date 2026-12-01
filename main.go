@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"strings"
 )
 
@@ -28,6 +29,13 @@ type options struct {
 }
 
 var version = "dev"
+
+// the launcher must exec from the leader thread, the only one the tracer seizes
+func init() {
+	if len(os.Args) > 2 && os.Args[1] == "__launch" {
+		runtime.LockOSThread()
+	}
+}
 
 func main() {
 	// the tracer starts its child stopped so it can seize it before exec
