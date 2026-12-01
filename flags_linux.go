@@ -166,6 +166,7 @@ func symbolicArg(name string, index int, value uint64) (string, bool) {
 		if decode.index != index {
 			continue
 		}
+
 		if decode.values != nil {
 			if text, ok := decode.values[value]; ok {
 				return text, true
@@ -188,9 +189,11 @@ func bitNames(bits []bitName, value uint64) (string, bool) {
 		field = bits[0].bit
 		bits = bits[1:]
 	}
+
 	if field != 0 && value&field == field {
 		return "", false
 	}
+
 	zero := value == 0
 	if field != 0 {
 		zero = value&field == 0
@@ -203,9 +206,11 @@ func bitNames(bits []bitName, value uint64) (string, bool) {
 			}
 			continue
 		}
+
 		if rest&flag.bit != flag.bit {
 			continue
 		}
+
 		names = append(names, flag.name)
 		rest &^= flag.bit
 	}

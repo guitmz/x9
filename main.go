@@ -21,12 +21,12 @@ type options struct {
 	summary   bool
 	json      bool
 	filter    string
+	filterSet map[string]bool
 	output    io.Writer
 	colour    bool
 	version   bool
 }
 
-// version is overridden at build time with -ldflags "-X main.version=..."
 var version = "dev"
 
 func main() {
@@ -100,7 +100,7 @@ func main() {
 	os.Exit(code)
 }
 
-// json goes to stdout so it can be piped, text keeps the strace convention
+// json goes to stdout so it can be piped
 func defaultOutput(asJSON bool) io.Writer {
 	if asJSON {
 		return os.Stdout

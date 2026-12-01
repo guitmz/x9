@@ -31,6 +31,14 @@ type call struct {
 	synthetic bool
 }
 
+// resolvedName returns the captured name, or the table name for a number captured without one
+func (c *call) resolvedName() string {
+	if c.name != "" {
+		return c.name
+	}
+	return syscallName(c.number)
+}
+
 type task struct {
 	call    *call
 	stopped bool
@@ -44,12 +52,13 @@ type totals struct {
 	duration      time.Duration
 }
 
-// launch runs in the hidden child. It stops itself so the tracer can seize it, then execs the resolved path.
+// launch runs in the hidden child. It stops itself so the tracer can seize it, then execs the resolved path
 func launch(path string, args []string) {
 	if err := syscall.Kill(os.Getpid(), syscall.SIGSTOP); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+
 	if err := syscall.Exec(path, args, os.Environ()); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -65,7 +74,7 @@ const (
 	ptraceEventStop      = 0x80
 )
 
-// ptraceCommand issues a ptrace request whose address argument is zero, data carries the seize flags.
+// ptraceCommand issues a ptrace request whose address argument is 0, data carries the seize flags
 func ptraceCommand(request, pid, data uintptr) error {
 	_, _, errno := syscall.Syscall6(syscall.SYS_PTRACE, request, pid, 0, data, 0, 0)
 	if errno != 0 {
@@ -78,6 +87,9 @@ func trace(args []string, opts options) (int, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
+	// main validates the trace= prefix, so split the filter once here
+	opts.filterSet = parseFilter(opts.filter)
+
 	pid := opts.pid
 	var cmd *exec.Cmd
 	if pid == 0 {
@@ -86,6 +98,7 @@ func trace(args []string, opts options) (int, error) {
 		if err != nil {
 			return 1, err
 		}
+
 		self, err := os.Executable()
 		if err != nil {
 			return 1, err
@@ -100,6 +113,7 @@ func trace(args []string, opts options) (int, error) {
 				cmd.Stdout = os.Stderr
 			}
 		}
+
 		if err := cmd.Start(); err != nil {
 			return 1, err
 		}
@@ -113,7 +127,7 @@ func trace(args []string, opts options) (int, error) {
 	tasks := map[int]*task{pid: {}}
 	// the root exit status comes from the thread group leader, which is the launched pid in launch mode
 	rootTID := pid
-	// shortcut: entries stay for the trace lifetime, clear them if a long follow trace of a forking server ever matters
+	// entries stay for the trace lifetime, clear them if a long follow trace of a forking server ever matters
 	dead := map[int]bool{}
 	defer func() {
 		for tid, t := range tasks {
@@ -139,6 +153,7 @@ func trace(args []string, opts options) (int, error) {
 			if err == syscall.EINTR {
 				continue
 			}
+
 			if err != nil {
 				return 1, err
 			}
@@ -156,7 +171,7 @@ func trace(args []string, opts options) (int, error) {
 		if err := ptraceCommand(ptraceSeize, uintptr(pid), uintptr(flags)); err != nil {
 			return 1, fmt.Errorf("seize launch child: %w", err)
 		}
-		// the launch exec is reported from the stop, so its real entry must not report twice
+		// the launch exec is reported from the stop, so its real entry must not report 2x
 		tasks[pid].launch = true
 
 		// the launch stop is the exec trap, so report the exec call the kernel never shows us
@@ -184,10 +199,12 @@ func trace(args []string, opts options) (int, error) {
 			if err != nil {
 				return 1, fmt.Errorf("list threads of %d: %w", tgid, err)
 			}
+
 			for _, tid := range tids {
 				if seized[tid] {
 					continue
 				}
+
 				if err := ptraceCommand(ptraceSeize, uintptr(tid), uintptr(flags)); err != nil {
 					if errors.Is(err, syscall.ESRCH) {
 						// the thread exited before attach reached it
@@ -195,12 +212,14 @@ func trace(args []string, opts options) (int, error) {
 					}
 					return 1, fmt.Errorf("attach to thread %d: %w", tid, err)
 				}
+
 				if err := ptraceCommand(ptraceInterrupt, uintptr(tid), 0); err != nil {
 					if errors.Is(err, syscall.ESRCH) {
 						continue
 					}
 					return 1, fmt.Errorf("interrupt thread %d: %w", tid, err)
 				}
+
 				seized[tid] = true
 				added = append(added, tid)
 			}
@@ -214,10 +233,12 @@ func trace(args []string, opts options) (int, error) {
 						break
 					}
 				}
+
 				if err != nil || !st.Stopped() {
 					// the thread left the group before its interrupt stop could be reaped
 					continue
 				}
+
 				tasks[tid] = &task{stopped: true}
 			}
 
@@ -297,6 +318,7 @@ func trace(args []string, opts options) (int, error) {
 				// the thread was killed before its child event could be read
 				continue
 			}
+
 			if err != nil {
 				return 1, err
 			}
@@ -311,9 +333,11 @@ func trace(args []string, opts options) (int, error) {
 				// the thread was killed before its exec event could be read
 				continue
 			}
+
 			if err != nil {
 				return 1, err
 			}
+
 			if old := tasks[int(msg)]; msg != 0 && int(msg) != tid && old != nil {
 				// move the pending execve call to the tid the kernel now reports
 				tasks[tid] = old
@@ -344,17 +368,18 @@ func trace(args []string, opts options) (int, error) {
 
 			arch, ok := archMatches(info[:])
 			if !ok {
-				return 1, fmt.Errorf("tracee architecture %d does not match the tracer %d, mixed architecture tracing is not supported", arch, auditArchs[runtime.GOARCH])
+				return 1, fmt.Errorf("tracee arch %d does not match the tracer %d, mixed arch tracing is not supported", arch, auditArchs[runtime.GOARCH])
 			}
 
 			switch info[0] {
 			case 1:
 				number := binary.NativeEndian.Uint64(info[24:32])
-				// the launch exec is already reported from the seize stop, so drop its entry
+				// the launch exec is already reported from the seize stop
 				if t.launch && number == syscallNumberOf("execve") {
 					t.launch = false
 					break
 				}
+
 				c := &call{number: number, name: syscallName(number), paths: map[int]string{}, start: time.Now()}
 				for i := range c.args {
 					c.args[i] = binary.NativeEndian.Uint64(info[32+i*8:])
@@ -368,7 +393,7 @@ func trace(args []string, opts options) (int, error) {
 					}
 
 					if i, ok := argvArgs[name]; ok {
-						// envp stays a raw pointer, its size is unbounded and rarely useful
+						// envp stays a raw pointer, its size is unbounded and not really useful
 						c.argv = readStrings(tid, c.args[i])
 					}
 				}
@@ -379,6 +404,7 @@ func trace(args []string, opts options) (int, error) {
 					if !opts.raw {
 						t.call.buf = decodeBuffer(tid, t.call, result)
 					}
+
 					if err := reportCall(opts, tid, t.call, result, info[32] != 0, counts, start); err != nil {
 						return 1, err
 					}
@@ -417,20 +443,19 @@ func trace(args []string, opts options) (int, error) {
 		for j, s := range header {
 			widths[j] = len(s)
 		}
+
 		rows := make([][6]string, 0, len(names)+1)
 		for _, name := range names {
 			c := counts[name]
-			row := [6]string{name, strconv.Itoa(c.count), strconv.Itoa(c.failed), c.duration.String(), percentOf(c.duration, sum.duration), usecsPerCall(c.duration, c.count)}
+			rows = append(rows, [6]string{name, strconv.Itoa(c.count), strconv.Itoa(c.failed), c.duration.String(), percentOf(c.duration, sum.duration), usecsPerCall(c.duration, c.count)})
+		}
+
+		rows = append(rows, [6]string{"total", strconv.Itoa(sum.count), strconv.Itoa(sum.failed), sum.duration.String(), percentOf(sum.duration, sum.duration), usecsPerCall(sum.duration, sum.count)})
+		for _, row := range rows {
 			for j, s := range row {
 				widths[j] = max(widths[j], len(s))
 			}
-			rows = append(rows, row)
 		}
-		total := [6]string{"total", strconv.Itoa(sum.count), strconv.Itoa(sum.failed), sum.duration.String(), percentOf(sum.duration, sum.duration), usecsPerCall(sum.duration, sum.count)}
-		for j, s := range total {
-			widths[j] = max(widths[j], len(s))
-		}
-		rows = append(rows, total)
 
 		if _, err := fmt.Fprintf(opts.output, "%-*s  %*s  %*s  %*s  %*s  %*s\n", widths[0], header[0], widths[1], header[1], widths[2], header[2], widths[3], header[3], widths[4], header[4], widths[5], header[5]); err != nil {
 			return 1, err
@@ -444,24 +469,26 @@ func trace(args []string, opts options) (int, error) {
 	return rootCode, nil
 }
 
-// statusValue reads a numeric field from /proc/<pid>/status.
+// statusValue reads a numeric field from /proc/<pid>/status
 func statusValue(pid int, key string) (int, bool) {
 	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
 	if err != nil {
 		return 0, false
 	}
+
 	for _, line := range strings.Split(string(data), "\n") {
 		value, ok := strings.CutPrefix(line, key+":")
 		if !ok {
 			continue
 		}
+
 		n, err := strconv.Atoi(strings.TrimSpace(value))
 		return n, err == nil
 	}
 	return 0, false
 }
 
-// threadGroup returns the leader tid for a thread, or the tid itself when /proc cannot say.
+// threadGroup returns the leader tid for a thread or the tid itself
 func threadGroup(pid int) int {
 	if tgid, ok := statusValue(pid, "Tgid"); ok && tgid > 0 {
 		return tgid
@@ -469,16 +496,18 @@ func threadGroup(pid int) int {
 	return pid
 }
 
-// threadIDs lists the tids in a thread group, nil when the group has no task directory.
+// threadIDs lists the tids in a thread group, nil when the group has no task directory
 func threadIDs(tgid int) ([]int, error) {
 	entries, err := os.ReadDir(fmt.Sprintf("/proc/%d/task", tgid))
 	if errors.Is(err, os.ErrNotExist) {
 		// a vanished or single thread group keeps the initial pid as the only task
 		return nil, nil
 	}
+
 	if err != nil {
 		return nil, err
 	}
+
 	tids := make([]int, 0, len(entries))
 	for _, entry := range entries {
 		if tid, err := strconv.Atoi(entry.Name()); err == nil {
@@ -489,16 +518,12 @@ func threadIDs(tgid int) ([]int, error) {
 }
 
 func reportCall(opts options, tid int, c *call, result int64, failed bool, counts map[string]totals, start time.Time) error {
-	name := c.name
-	if name == "" {
-		name = syscallName(c.number)
-	}
+	name := c.resolvedName()
 	// -Z wins when both filters are given
-	if !matches(opts.filter, name) || (opts.failed && !failed) || (opts.passing && !opts.failed && failed) {
+	if !matchFilter(opts.filterSet, name) || (opts.failed && !failed) || (opts.passing && !opts.failed && failed) {
 		return nil
 	}
 	if opts.summary {
-		// shortcut: -j is ignored in summary mode, render JSON counts if jq users ask for them
 		total := counts[name]
 		total.count++
 		if failed {
@@ -514,22 +539,26 @@ func reportCall(opts options, tid int, c *call, result int64, failed bool, count
 		if err != nil {
 			return fmt.Errorf("encode call: %w", err)
 		}
+
 		_, err = fmt.Fprintln(opts.output, string(data))
 		return err
 	}
+
 	p := opts.palette()
 	prefix := ""
 	if opts.numbers {
 		prefix += p.wrap(p.dim, fmt.Sprintf("%3d", c.number)) + " "
 	}
+
 	if opts.relative {
 		prefix += p.wrap(p.dim, time.Since(start).String()) + " "
 	}
+
 	_, err := fmt.Fprintln(opts.output, prefix+formatCallWith(p, tid, c, result, failed, opts.follow, opts.raw, opts.multiline))
 	return err
 }
 
-// jsonCall is the per call model written as one JSON line.
+// jsonCall is the per call model written as one JSON line
 type jsonCall struct {
 	PID     int       `json:"pid"`
 	Syscall string    `json:"syscall"`
@@ -538,17 +567,14 @@ type jsonCall struct {
 	Error   string    `json:"error,omitempty"`
 }
 
-// jsonArg is one argument entry. The list keeps position, so kernel names may repeat.
+// jsonArg is one argument entry
 type jsonArg struct {
 	Name  string `json:"name"`
 	Value string `json:"value"`
 }
 
 func jsonCallFor(pid int, c *call, result int64, failed, raw bool) jsonCall {
-	name := c.name
-	if name == "" {
-		name = syscallName(c.number)
-	}
+	name := c.resolvedName()
 	names := argNames[c.number]
 	values := argValues(name, c, raw)
 	args := make([]jsonArg, len(values))
@@ -557,6 +583,7 @@ func jsonCallFor(pid int, c *call, result int64, failed, raw bool) jsonCall {
 		if label == "" {
 			label = fmt.Sprintf("arg%d", i)
 		}
+
 		args[i] = jsonArg{Name: label, Value: value}
 	}
 
@@ -571,11 +598,12 @@ func jsonCallFor(pid int, c *call, result int64, failed, raw bool) jsonCall {
 	return out
 }
 
-// palette returns the escape codes for terminal output, or the zero value for plain text.
+// palette returns the escape codes for terminal output, or the zero value for plain text
 func (o options) palette() palette {
 	if !o.colour {
 		return palette{}
 	}
+
 	return palette{
 		dim:  "\x1b[2m",
 		args: [3]string{"\x1b[34m", "\x1b[33m", "\x1b[32m"},
@@ -584,23 +612,29 @@ func (o options) palette() palette {
 	}
 }
 
-func matches(filter, name string) bool {
+// parseFilter splits an -e value into the names to show, nil when every call passes
+func parseFilter(filter string) map[string]bool {
 	if filter == "" {
-		return true
+		return nil
 	}
 
+	set := map[string]bool{}
 	for _, item := range strings.Split(strings.TrimPrefix(filter, "trace="), ",") {
-		if item == name {
-			return true
-		}
+		set[item] = true
 	}
-	return false
+	return set
 }
 
-// wordSize is the pointer size used to read argument vectors.
+// matchFilter reports whether a call name passes the parsed set
+func matchFilter(set map[string]bool, name string) bool {
+	return set == nil || set[name]
+}
+
+// wordSize is the pointer size used to read argument vectors
+// TODO: check if this can be done w/o unsafe
 const wordSize = unsafe.Sizeof(uintptr(0))
 
-// wordValue decodes a pointer sized word with the host byte order.
+// wordValue decodes a pointer sized word with the host byte order
 func wordValue(word []byte) uint64 {
 	if len(word) == 4 {
 		return uint64(binary.NativeEndian.Uint32(word))
@@ -608,8 +642,8 @@ func wordValue(word []byte) uint64 {
 	return binary.NativeEndian.Uint64(word)
 }
 
-// peekWords reads up to max bytes from a tracee in pointer sized words and stops at the first unreadable word.
-// When stopAtNUL is set it also stops after the first zero byte.
+// peekWords reads up to max bytes from a tracee in pointer sized words and stops at the first unreadable word
+// When stopAtNUL is set it also stops after the first zero byte
 func peekWords(pid int, addr uintptr, max int64, stopAtNUL bool) []byte {
 	data := make([]byte, 0, max)
 	for int64(len(data)) < max {
@@ -618,6 +652,7 @@ func peekWords(pid int, addr uintptr, max int64, stopAtNUL bool) []byte {
 		if err != nil || n <= 0 {
 			break
 		}
+
 		chunk := word[:int(min(int64(n), max-int64(len(data))))]
 		if stopAtNUL {
 			for i, b := range chunk {
@@ -642,48 +677,49 @@ func readString(pid int, addr uint64) string {
 			return string(data[:i])
 		}
 	}
+
 	if len(data) == 256 {
 		return string(data) + "..."
 	}
 	return string(data)
 }
 
-// previewSize caps the bytes shown for a read or write buffer.
+// previewSize caps the bytes shown for a read or write buffer
 const previewSize = 16
 
-// previewCount returns the bytes to preview and whether the count outgrew the cap.
-func previewCount(c *call, result int64) (int64, bool) {
+// previewCount returns the buffer spec, the bytes to preview, and whether the count outgrew the cap
+func previewCount(c *call, result int64) (bufferSpec, int64, bool) {
 	spec, ok := bufferArgs[c.name]
 	if !ok {
-		return 0, false
+		return spec, 0, false
 	}
+
 	count := int64(c.args[spec.count])
 	switch c.name {
 	case "read", "pread64", "getrandom":
 		if result <= 0 {
-			return 0, false
+			return spec, 0, false
 		}
 		count = result
 	}
+
 	if count <= 0 {
-		return 0, false
+		return spec, 0, false
 	}
+
 	if count > previewSize {
-		return previewSize, true
+		return spec, previewSize, true
 	}
-	return count, false
+	return spec, count, false
 }
 
-// decodeBuffer renders a short preview of the buffer a call moved.
+// decodeBuffer renders a short preview of the buffer a call moved
 func decodeBuffer(pid int, c *call, result int64) string {
-	spec, ok := bufferArgs[c.name]
-	if !ok {
-		return ""
-	}
-	count, marker := previewCount(c, result)
+	spec, count, marker := previewCount(c, result)
 	if count == 0 {
 		return ""
 	}
+
 	preview := fmt.Sprintf("%q", readBytes(pid, c.args[spec.buf], count))
 	if marker {
 		preview += "..."
@@ -691,7 +727,7 @@ func decodeBuffer(pid int, c *call, result int64) string {
 	return preview
 }
 
-// readBytes reads up to n bytes from a tracee and stops at the first unreadable word.
+// readBytes reads up to n bytes from a tracee and stops at the first unreadable word
 func readBytes(pid int, addr uint64, n int64) []byte {
 	return peekWords(pid, uintptr(addr), n, false)
 }
@@ -736,8 +772,11 @@ var pathArgs = map[string][]int{
 	"statx": {1}, "openat2": {1},
 }
 
-// bufferArgs names the buffer and length arguments of calls that move data.
-var bufferArgs = map[string]struct{ buf, count int }{
+// bufferSpec names the buffer and length arguments of a call that moves data
+type bufferSpec struct{ buf, count int }
+
+// bufferArgs names the buffer and length arguments of calls that move data
+var bufferArgs = map[string]bufferSpec{
 	"read":      {1, 2},
 	"pread64":   {1, 2},
 	"getrandom": {0, 1},
@@ -745,8 +784,8 @@ var bufferArgs = map[string]struct{ buf, count int }{
 	"pwrite64":  {1, 2},
 }
 
-// auditArchs maps each supported Go architecture to the AUDIT_ARCH value in GET_SYSCALL_INFO.
-// x32 programs share the amd64 audit value.
+// auditArchs maps each supported Go architecture to the AUDIT_ARCH value in GET_SYSCALL_INFO
+// x32 programs share the amd64 audit value
 var auditArchs = map[string]uint32{
 	"386":      0x40000003,
 	"amd64":    0xC000003E,
@@ -763,13 +802,13 @@ var auditArchs = map[string]uint32{
 	"s390x":    0x80000016,
 }
 
-// archMatches reads the tracee architecture from a syscall info buffer and reports whether this tracer can decode it.
+// archMatches reads the tracee architecture from a syscall info buffer and reports whether this tracer can decode it
 func archMatches(info []byte) (uint32, bool) {
 	arch := binary.NativeEndian.Uint32(info[4:8])
 	return arch, arch == auditArchs[runtime.GOARCH]
 }
 
-// syscallNumberOf resolves a call name in the generated table, 0 when this architecture has no such call.
+// syscallNumberOf resolves a call name in the generated table, 0 when this architecture has no such call
 func syscallNumberOf(name string) uint64 {
 	for number, n := range syscallNames {
 		if n == name {
@@ -801,7 +840,7 @@ func (p palette) wrap(style, text string) string {
 	return style + text + reset
 }
 
-// argStyle cycles through three styles so neighbouring argument values differ.
+// argStyle cycles through three styles so next argument values differ
 func (p palette) argStyle(i int) string {
 	return p.args[i%len(p.args)]
 }
@@ -811,10 +850,7 @@ func formatCall(pid int, c *call, result int64, failed, showPID bool) string {
 }
 
 func formatCallWith(p palette, pid int, c *call, result int64, failed, showPID, raw, multiline bool) string {
-	name := c.name
-	if name == "" {
-		name = syscallName(c.number)
-	}
+	name := c.resolvedName()
 	names := argNames[c.number]
 	args := argValues(name, c, raw)
 	for i := range args {
@@ -829,15 +865,16 @@ func formatCallWith(p palette, pid int, c *call, result int64, failed, showPID, 
 		args[i] = value
 	}
 
-	var line string
+	open := p.wrap(p.dim, "(")
+	join := p.wrap(p.dim, ", ")
+	close := p.wrap(p.dim, ")")
 	if multiline {
-		line = name + p.wrap(p.dim, "(") + "\n  " +
-			strings.Join(args, p.wrap(p.dim, ",")+"\n  ") + "\n" +
-			p.wrap(p.dim, ")") + p.wrap(p.dim, " = ")
-	} else {
-		line = name + p.wrap(p.dim, "(") +
-			strings.Join(args, p.wrap(p.dim, ", ")) + p.wrap(p.dim, ")") + p.wrap(p.dim, " = ")
+		open += "\n  "
+		join = p.wrap(p.dim, ",") + "\n  "
+		close = "\n" + close
 	}
+
+	line := name + open + strings.Join(args, join) + close + p.wrap(p.dim, " = ")
 	text := fmt.Sprintf("%d", result)
 	style := p.ok
 	if failed {
@@ -854,7 +891,7 @@ func formatCallWith(p palette, pid int, c *call, result int64, failed, showPID, 
 	return line
 }
 
-// argValues renders the six arguments once for both text and JSON output.
+// argValues renders the six arguments once for both text and JSON output
 func argValues(name string, c *call, raw bool) []string {
 	args := make([]string, len(c.args))
 	for i, arg := range c.args {
@@ -875,9 +912,11 @@ func argValues(name string, c *call, raw bool) []string {
 				args[i] = value
 			}
 		}
+
 		if path, ok := c.paths[i]; ok && path != "" {
 			args[i] = fmt.Sprintf("%q", path)
 		}
+
 		if spec, ok := bufferArgs[name]; ok && spec.buf == i && c.buf != "" {
 			args[i] = c.buf
 		}
@@ -900,11 +939,12 @@ func percentOf(part, total time.Duration) string {
 	return fmt.Sprintf("%.1f", float64(part)/float64(total)*100)
 }
 
-// usecsPerCall rounds the average call duration to whole microseconds.
+// usecsPerCall rounds the average call duration to whole microseconds
 func usecsPerCall(d time.Duration, count int) string {
 	if count <= 0 {
 		return "0"
 	}
+
 	avg := d / time.Duration(count)
 	return strconv.FormatInt(int64((avg+time.Microsecond/2)/time.Microsecond), 10)
 }
