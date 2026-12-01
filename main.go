@@ -30,6 +30,11 @@ type options struct {
 var version = "dev"
 
 func main() {
+	// the tracer starts its child stopped so it can seize it before exec
+	if len(os.Args) > 2 && os.Args[1] == "__launch" {
+		launch(os.Args[2:])
+	}
+
 	var opts options
 	var output string
 	flag.IntVar(&opts.pid, "p", 0, "attach to a process")

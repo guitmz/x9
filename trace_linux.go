@@ -21,13 +21,14 @@ import (
 )
 
 type call struct {
-	number uint64
-	name   string
-	args   [6]uint64
-	paths  map[int]string
-	argv   []string
-	buf    string
-	start  time.Time
+	number    uint64
+	name      string
+	args      [6]uint64
+	paths     map[int]string
+	argv      []string
+	buf       string
+	start     time.Time
+	synthetic bool
 }
 
 type task struct {
@@ -35,11 +36,42 @@ type task struct {
 	stopped bool
 	newborn bool
 	dying   bool
+	launch  bool
 }
 
 type totals struct {
 	count, failed int
 	duration      time.Duration
+}
+
+// launch runs in the hidden child. It stops itself so the tracer can seize it, then execs the command.
+func launch(args []string) {
+	if err := syscall.Kill(os.Getpid(), syscall.SIGSTOP); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	if err := syscall.Exec(args[0], args, os.Environ()); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+// ptrace requests newer than the syscall package covers
+const (
+	ptraceSeize          = 0x4206
+	ptraceInterrupt      = 0x4207
+	ptraceListen         = 0x4208
+	ptraceGetSyscallInfo = 0x420e
+	ptraceEventStop      = 0x80
+)
+
+// ptraceCommand issues a ptrace request whose address argument is zero, data carries the seize flags.
+func ptraceCommand(request, pid, data uintptr) error {
+	_, _, errno := syscall.Syscall6(syscall.SYS_PTRACE, request, pid, 0, data, 0, 0)
+	if errno != 0 {
+		return errno
+	}
+	return nil
 }
 
 func trace(args []string, opts options) (int, error) {
@@ -49,7 +81,12 @@ func trace(args []string, opts options) (int, error) {
 	pid := opts.pid
 	var cmd *exec.Cmd
 	if pid == 0 {
-		cmd = exec.Command(args[0], args[1:]...)
+		self, err := os.Executable()
+		if err != nil {
+			return 1, err
+		}
+		// the launcher stops itself so the tracer can seize it before exec
+		cmd = exec.Command(self, append([]string{"__launch"}, args...)...)
 		// a quiet tracee keeps its prints out of the trace
 		if opts.forward {
 			cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
@@ -58,7 +95,6 @@ func trace(args []string, opts options) (int, error) {
 				cmd.Stdout = os.Stderr
 			}
 		}
-		cmd.SysProcAttr = &syscall.SysProcAttr{Ptrace: true}
 		if err := cmd.Start(); err != nil {
 			return 1, err
 		}
@@ -67,8 +103,6 @@ func trace(args []string, opts options) (int, error) {
 		defer func() {
 			_ = cmd.Process.Release()
 		}()
-	} else if err := syscall.PtraceAttach(pid); err != nil {
-		return 1, fmt.Errorf("attach to %d: %w", pid, err)
 	}
 
 	tasks := map[int]*task{pid: {}}
@@ -82,97 +116,115 @@ func trace(args []string, opts options) (int, error) {
 		}
 	}()
 
-	// attach covers the whole thread group, not only the selected tid
-	var attached []int
-	if cmd == nil {
-		for _, tid := range threadIDs(threadGroup(pid)) {
-			if tid == pid {
-				continue
-			}
-			if err := syscall.PtraceAttach(tid); err != nil {
-				if errors.Is(err, syscall.ESRCH) {
-					// the thread exited before attach reached it
-					continue
-				}
-				return 1, fmt.Errorf("attach to thread %d: %w", tid, err)
-			}
-			tasks[tid] = &task{stopped: true}
-			attached = append(attached, tid)
-		}
-	}
-
-	var status syscall.WaitStatus
-	for {
-		_, err := syscall.Wait4(pid, &status, 0, nil)
-		if err == syscall.EINTR {
-			continue
-		}
-		if err != nil {
-			return 1, err
-		}
-		break
-	}
-
-	if status.Exited() || status.Signaled() {
-		delete(tasks, pid)
-		return exitCode(status), nil
-	}
-
-	if !status.Stopped() {
-		return 1, fmt.Errorf("unexpected initial wait status %v", status)
-	}
-
-	counts := map[string]totals{}
-	start := time.Now()
-
-	if cmd != nil {
-		// the launch stop is the exec trap, so report the exec call the kernel never shows us
-		if number := syscallNumberOf("execve"); number != 0 {
-			c := &call{number: number, name: "execve", paths: map[int]string{0: cmd.Path}, argv: cmd.Args, start: start}
-			if err := reportCall(opts, pid, c, 0, false, counts, start); err != nil {
-				return 1, err
-			}
-		}
-	}
-
-	tasks[pid].stopped = true
 	flags := syscall.PTRACE_O_TRACESYSGOOD | syscall.PTRACE_O_TRACEEXEC
 	if opts.follow {
 		flags |= syscall.PTRACE_O_TRACECLONE | syscall.PTRACE_O_TRACEFORK | syscall.PTRACE_O_TRACEVFORK
 	}
 
-	if err := syscall.PtraceSetOptions(pid, flags); err != nil {
-		return 1, err
-	}
+	counts := map[string]totals{}
+	start := time.Now()
 
-	if err := syscall.PtraceSyscall(pid, 0); err != nil {
-		return 1, err
-	}
-	tasks[pid].stopped = false
-
-	// each attached thread waits in its own attach stop, resume them under the same flags
-	for _, tid := range attached {
-		var st syscall.WaitStatus
-		var err error
+	var status syscall.WaitStatus
+	if cmd != nil {
+		// reap the launcher SIGSTOP, seize the stopped child, then continue it into the exec
 		for {
-			_, err = syscall.Wait4(tid, &st, 0, nil)
-			if err != syscall.EINTR {
+			_, err := syscall.Wait4(pid, &status, syscall.WUNTRACED, nil)
+			if err == syscall.EINTR {
+				continue
+			}
+			if err != nil {
+				return 1, err
+			}
+			break
+		}
+
+		if !status.Stopped() {
+			if status.Exited() || status.Signaled() {
+				delete(tasks, pid)
+				return exitCode(status), nil
+			}
+			return 1, fmt.Errorf("unexpected launcher wait status %v", status)
+		}
+
+		if err := ptraceCommand(ptraceSeize, uintptr(pid), uintptr(flags)); err != nil {
+			return 1, fmt.Errorf("seize launch child: %w", err)
+		}
+		// the launch exec is reported from the stop, so its real entry must not report twice
+		tasks[pid].launch = true
+
+		// the launch stop is the exec trap, so report the exec call the kernel never shows us
+		if number := syscallNumberOf("execve"); number != 0 {
+			c := &call{number: number, name: "execve", paths: map[int]string{0: args[0]}, argv: args, start: start, synthetic: true}
+			if err := reportCall(opts, pid, c, 0, false, counts, start); err != nil {
+				return 1, err
+			}
+		}
+
+		// SIGCONT cancels the group stop and the child proceeds into the exec
+		if err := syscall.PtraceSyscall(pid, int(syscall.SIGCONT)); err != nil {
+			return 1, err
+		}
+		tasks[pid].stopped = false
+	} else {
+		// seize and interrupt every thread, then repeat until a pass finds no new tid.
+		// stopped threads cannot create another, so an empty pass means the group converged
+		tgid := threadGroup(pid)
+		seized := map[int]bool{}
+		for {
+			var added []int
+			tids, err := threadIDs(tgid)
+			if err != nil {
+				return 1, fmt.Errorf("list threads of %d: %w", tgid, err)
+			}
+			for _, tid := range tids {
+				if seized[tid] {
+					continue
+				}
+				if err := ptraceCommand(ptraceSeize, uintptr(tid), uintptr(flags)); err != nil {
+					if errors.Is(err, syscall.ESRCH) {
+						// the thread exited before attach reached it
+						continue
+					}
+					return 1, fmt.Errorf("attach to thread %d: %w", tid, err)
+				}
+				if err := ptraceCommand(ptraceInterrupt, uintptr(tid), 0); err != nil {
+					if errors.Is(err, syscall.ESRCH) {
+						continue
+					}
+					return 1, fmt.Errorf("interrupt thread %d: %w", tid, err)
+				}
+				seized[tid] = true
+				added = append(added, tid)
+			}
+
+			for _, tid := range added {
+				var st syscall.WaitStatus
+				var err error
+				for {
+					_, err = syscall.Wait4(tid, &st, 0, nil)
+					if err != syscall.EINTR {
+						break
+					}
+				}
+				if err != nil || !st.Stopped() {
+					// the thread left the group before its interrupt stop could be reaped
+					continue
+				}
+				tasks[tid] = &task{stopped: true}
+			}
+
+			if len(added) == 0 {
 				break
 			}
 		}
-		if err != nil || !st.Stopped() {
-			// the thread left the group before its attach stop could be reaped
-			delete(tasks, tid)
-			continue
-		}
 
-		if err := syscall.PtraceSetOptions(tid, flags); err != nil {
-			return 1, err
+		// every thread is stopped now, resume them under the options set at seize
+		for tid, t := range tasks {
+			if err := syscall.PtraceSyscall(tid, 0); err != nil && !errors.Is(err, syscall.ESRCH) {
+				return 1, fmt.Errorf("resume thread %d: %w", tid, err)
+			}
+			t.stopped = false
 		}
-		if err := syscall.PtraceSyscall(tid, 0); err != nil {
-			return 1, err
-		}
-		tasks[tid].stopped = false
 	}
 
 	rootCode := 0
@@ -211,8 +263,21 @@ func trace(args []string, opts options) (int, error) {
 
 		t.stopped = true
 		sig := 0
+		event := int(status) >> 16
 		cause := status.TrapCause()
 		switch {
+		case event == ptraceEventStop && !t.newborn:
+			// a seized tracee reports a group stop as an event stop carrying the stop signal
+			switch status.StopSignal() {
+			case syscall.SIGSTOP, syscall.SIGTSTP, syscall.SIGTTIN, syscall.SIGTTOU:
+				// keep the group stopped until SIGCONT arrives, then the wakeup stop is suppressed below
+				if err := ptraceCommand(ptraceListen, uintptr(tid), 0); err != nil && !errors.Is(err, syscall.ESRCH) {
+					return 1, err
+				}
+				continue
+			}
+		case status.StopSignal() == syscall.SIGCONT:
+			// resume without delivering SIGCONT again so the woken process continues
 		case cause == syscall.PTRACE_EVENT_CLONE || cause == syscall.PTRACE_EVENT_FORK || cause == syscall.PTRACE_EVENT_VFORK:
 			child, err := syscall.PtraceGetEventMsg(tid)
 			if errors.Is(err, syscall.ESRCH) {
@@ -252,7 +317,7 @@ func trace(args []string, opts options) (int, error) {
 		case cause > 0:
 		case status.StopSignal() == syscall.SIGTRAP|0x80:
 			var info [88]byte
-			_, _, errno := syscall.Syscall6(syscall.SYS_PTRACE, 0x420e, uintptr(tid), uintptr(len(info)), uintptr(unsafe.Pointer(&info[0])), 0, 0)
+			_, _, errno := syscall.Syscall6(syscall.SYS_PTRACE, ptraceGetSyscallInfo, uintptr(tid), uintptr(len(info)), uintptr(unsafe.Pointer(&info[0])), 0, 0)
 			if errno == syscall.ESRCH {
 				// the thread is already dead but its exit event is still queued, keep the task so the exit sets rootCode
 				t.call = nil
@@ -272,6 +337,11 @@ func trace(args []string, opts options) (int, error) {
 			switch info[0] {
 			case 1:
 				number := binary.NativeEndian.Uint64(info[24:32])
+				// the launch exec is already reported from the seize stop, so drop its entry
+				if t.launch && number == syscallNumberOf("execve") {
+					t.launch = false
+					break
+				}
 				c := &call{number: number, name: syscallName(number), paths: map[int]string{}, start: time.Now()}
 				for i := range c.args {
 					c.args[i] = binary.NativeEndian.Uint64(info[32+i*8:])
@@ -305,7 +375,7 @@ func trace(args []string, opts options) (int, error) {
 		case t.newborn && status.StopSignal() == syscall.SIGSTOP:
 			t.newborn = false
 		default:
-			// group stop signals are re-raised here, add suppression if external stops must pass through
+			// group stop signals are raised again here, add suppression if external stops must pass through
 			sig = int(status.StopSignal())
 		}
 		if !t.dying {
@@ -386,11 +456,15 @@ func threadGroup(pid int) int {
 	return pid
 }
 
-// threadIDs lists the tids in a thread group, nil when /proc cannot say.
-func threadIDs(tgid int) []int {
+// threadIDs lists the tids in a thread group, nil when the group has no task directory.
+func threadIDs(tgid int) ([]int, error) {
 	entries, err := os.ReadDir(fmt.Sprintf("/proc/%d/task", tgid))
+	if errors.Is(err, os.ErrNotExist) {
+		// a vanished or single thread group keeps the initial pid as the only task
+		return nil, nil
+	}
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	tids := make([]int, 0, len(entries))
 	for _, entry := range entries {
@@ -398,7 +472,7 @@ func threadIDs(tgid int) []int {
 			tids = append(tids, tid)
 		}
 	}
-	return tids
+	return tids, nil
 }
 
 func reportCall(opts options, tid int, c *call, result int64, failed bool, counts map[string]totals, start time.Time) error {
@@ -666,7 +740,7 @@ var auditArchs = map[string]uint32{
 	"arm":      0x40000028,
 	"arm64":    0xC00000B7,
 	"loong64":  0xC0000102,
-	"mips":     0x80000008,
+	"mips":     0x00000008,
 	"mipsle":   0x40000008,
 	"mips64":   0x80000008,
 	"mips64le": 0xC0000008,
@@ -771,6 +845,11 @@ func formatCallWith(p palette, pid int, c *call, result int64, failed, showPID, 
 func argValues(name string, c *call, raw bool) []string {
 	args := make([]string, len(c.args))
 	for i, arg := range c.args {
+		if c.synthetic {
+			// the launch stop has no captured registers, so only known slots get a value
+			args[i] = "?"
+			continue
+		}
 		args[i] = fmt.Sprintf("%#x", arg)
 	}
 	if raw {
@@ -778,8 +857,10 @@ func argValues(name string, c *call, raw bool) []string {
 	}
 
 	for i, arg := range c.args {
-		if value, ok := symbolicArg(name, i, arg); ok {
-			args[i] = value
+		if !c.synthetic {
+			if value, ok := symbolicArg(name, i, arg); ok {
+				args[i] = value
+			}
 		}
 		if path, ok := c.paths[i]; ok && path != "" {
 			args[i] = fmt.Sprintf("%q", path)

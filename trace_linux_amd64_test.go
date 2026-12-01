@@ -106,8 +106,28 @@ func TestTraceInitialExec(t *testing.T) {
 	}
 
 	line := strings.TrimSuffix(output.String(), "\n")
-	if !strings.HasPrefix(line, `execve(filename="/bin/true", argv=["/bin/true"`) || !strings.HasSuffix(line, ") = 0") {
-		t.Fatalf("unexpected initial exec in trace %q", output.String())
+	want := `execve(filename="/bin/true", argv=["/bin/true"], envp=?, ?, ?, ?) = 0`
+	if line != want {
+		t.Fatalf("unexpected initial exec in trace %q, want %q", line, want)
+	}
+
+	// raw mode never reports the values the launch stop did not capture
+	output.Reset()
+	code, err = trace([]string{"/bin/true"}, options{
+		filter: "trace=execve",
+		raw:    true,
+		output: &output,
+	})
+	skipIfPtraceDenied(t, err)
+
+	if err != nil || code != 0 {
+		t.Fatalf("raw trace returned %d and %v", code, err)
+	}
+
+	line = strings.TrimSuffix(output.String(), "\n")
+	want = `execve(filename=?, argv=?, envp=?, ?, ?, ?) = 0`
+	if line != want {
+		t.Fatalf("unexpected raw initial exec in trace %q, want %q", line, want)
 	}
 }
 
