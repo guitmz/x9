@@ -372,8 +372,8 @@ func TestExitCode(t *testing.T) {
 }
 
 func TestRawArgValues(t *testing.T) {
-	c := &call{number: 59, args: [6]uint64{0xdead, 0xbeef, 1, 2, 3, 4}, paths: map[int]string{0: "/bin/true"}, argv: []string{"/bin/true"}}
-	want := []string{"0xdead", "0xbeef", "0x1", "0x2", "0x3", "0x4"}
+	c := &call{number: syscallNumberOf("execve"), args: [6]uint64{0xdead, 0xbeef, 1, 2, 3, 4}, paths: map[int]string{0: "/bin/true"}, argv: []string{"/bin/true"}}
+	want := []string{"0xdead", "0xbeef", "0x1"}
 	if got := argValues("execve", c, true); !slices.Equal(got, want) {
 		t.Fatalf("raw values got %q, want %q", got, want)
 	}
@@ -385,13 +385,13 @@ func TestRawArgValues(t *testing.T) {
 }
 
 func TestSyntheticArgValues(t *testing.T) {
-	c := &call{number: 59, synthetic: true, paths: map[int]string{0: "/bin/true"}, argv: []string{"/bin/true"}}
-	want := []string{`"/bin/true"`, `["/bin/true"]`, "?", "?", "?", "?"}
+	c := &call{number: syscallNumberOf("execve"), synthetic: true, paths: map[int]string{0: "/bin/true"}, argv: []string{"/bin/true"}}
+	want := []string{`"/bin/true"`, `["/bin/true"]`, "?"}
 	if got := argValues("execve", c, false); !slices.Equal(got, want) {
 		t.Fatalf("synthetic values got %q, want %q", got, want)
 	}
 
-	want = []string{"?", "?", "?", "?", "?", "?"}
+	want = []string{"?", "?", "?"}
 	if got := argValues("execve", c, true); !slices.Equal(got, want) {
 		t.Fatalf("synthetic raw values got %q, want %q", got, want)
 	}

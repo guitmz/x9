@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"runtime"
 	"sort"
 	"strconv"
@@ -42,7 +43,6 @@ func (c *call) resolvedName() string {
 type task struct {
 	call    *call
 	stopped bool
-	newborn bool
 	dying   bool
 	launch  bool
 }
@@ -182,8 +182,12 @@ func trace(args []string, opts options) (int, error) {
 			}
 		}
 
-		// SIGCONT cancels the group stop and the child proceeds into the exec
-		if err := syscall.PtraceSyscall(pid, int(syscall.SIGCONT)); err != nil {
+		// the seize trap drops injected signals, so a real SIGCONT ends the group stop before the child proceeds into the exec
+		if err := syscall.Kill(pid, syscall.SIGCONT); err != nil {
+			return 1, err
+		}
+
+		if err := syscall.PtraceSyscall(pid, 0); err != nil {
 			return 1, err
 		}
 		tasks[pid].stopped = false
@@ -261,9 +265,37 @@ func trace(args []string, opts options) (int, error) {
 		}
 	}
 
+	// Ctrl-C detaches an attach trace so the summary still prints, a launched child gets it from the terminal
+	interrupted := make(chan os.Signal, 1)
+	children := make(chan os.Signal, 1)
+	signal.Notify(interrupted, syscall.SIGINT)
+	signal.Notify(children, syscall.SIGCHLD)
+	defer signal.Stop(interrupted)
+	defer signal.Stop(children)
+
 	rootCode := 0
+loop:
 	for len(tasks) > 0 {
-		tid, err := syscall.Wait4(-1, &status, syscall.WALL, nil)
+		tid, err := syscall.Wait4(-1, &status, syscall.WALL|syscall.WNOHANG, nil)
+		if err == nil && tid == 0 {
+			select {
+			case <-children:
+			case <-interrupted:
+				if cmd != nil {
+					continue
+				}
+				// stop every running thread so the deferred detach releases it
+				for tid, t := range tasks {
+					if !t.stopped && ptraceCommand(ptraceInterrupt, uintptr(tid), 0) == nil {
+						_, err := syscall.Wait4(tid, &status, syscall.WALL, nil)
+						t.stopped = err == nil && status.Stopped()
+					}
+				}
+				break loop
+			}
+			continue
+		}
+
 		if err == syscall.EINTR {
 			continue
 		}
@@ -278,7 +310,7 @@ func trace(args []string, opts options) (int, error) {
 				continue
 			}
 			// the initial stop can be reaped before the parent fork event names the child
-			t = &task{newborn: true}
+			t = &task{}
 			tasks[tid] = t
 		}
 
@@ -300,18 +332,16 @@ func trace(args []string, opts options) (int, error) {
 		event := int(status) >> 16
 		cause := status.TrapCause()
 		switch {
-		case event == ptraceEventStop && !t.newborn:
-			// a seized tracee reports a group stop as an event stop carrying the stop signal
+		case event == ptraceEventStop:
+			// a seized tracee reports a group stop as an event stop carrying the stop signal, other event stops carry SIGTRAP
 			switch status.StopSignal() {
 			case syscall.SIGSTOP, syscall.SIGTSTP, syscall.SIGTTIN, syscall.SIGTTOU:
-				// keep the group stopped until SIGCONT arrives, then the wakeup stop is suppressed below
+				// keep the group stopped until SIGCONT arrives
 				if err := ptraceCommand(ptraceListen, uintptr(tid), 0); err != nil && !errors.Is(err, syscall.ESRCH) {
 					return 1, err
 				}
 				continue
 			}
-		case status.StopSignal() == syscall.SIGCONT:
-			// resume without delivering SIGCONT again so the woken process continues
 		case cause == syscall.PTRACE_EVENT_CLONE || cause == syscall.PTRACE_EVENT_FORK || cause == syscall.PTRACE_EVENT_VFORK:
 			child, err := syscall.PtraceGetEventMsg(tid)
 			if errors.Is(err, syscall.ESRCH) {
@@ -324,7 +354,7 @@ func trace(args []string, opts options) (int, error) {
 			}
 
 			if !dead[int(child)] && tasks[int(child)] == nil {
-				tasks[int(child)] = &task{newborn: true}
+				tasks[int(child)] = &task{}
 			}
 		case cause == syscall.PTRACE_EVENT_EXEC:
 			// a non leader thread execs under the leader tid and reports its old tid here
@@ -411,8 +441,6 @@ func trace(args []string, opts options) (int, error) {
 					t.call = nil
 				}
 			}
-		case t.newborn && status.StopSignal() == syscall.SIGSTOP:
-			t.newborn = false
 		default:
 			// group stop signals are raised again here, add suppression if external stops must pass through
 			sig = int(status.StopSignal())
@@ -764,7 +792,7 @@ func readStrings(pid int, addr uint64) []string {
 var argvArgs = map[string]int{"execve": 1, "execveat": 2}
 
 var pathArgs = map[string][]int{
-	"open": {0}, "stat": {0}, "lstat": {0}, "access": {0}, "execve": {0}, "chdir": {0}, "rename": {0, 1},
+	"open": {0}, "stat": {0}, "lstat": {0}, "stat64": {0}, "lstat64": {0}, "fstatat64": {1}, "access": {0}, "execve": {0}, "chdir": {0}, "rename": {0, 1},
 	"mkdir": {0}, "rmdir": {0}, "unlink": {0}, "readlink": {0},
 	"openat": {1}, "mkdirat": {1}, "mknodat": {1}, "fchownat": {1}, "newfstatat": {1}, "unlinkat": {1},
 	"renameat": {1, 3}, "linkat": {1, 3}, "symlinkat": {0, 2}, "readlinkat": {1}, "fchmodat": {1},
@@ -893,8 +921,16 @@ func formatCallWith(p palette, pid int, c *call, result int64, failed, showPID, 
 
 // argValues renders the six arguments once for both text and JSON output
 func argValues(name string, c *call, raw bool) []string {
-	args := make([]string, len(c.args))
-	for i, arg := range c.args {
+	// known calls skip the unused trailing registers
+	n := len(c.args)
+	if names, ok := argNames[c.number]; ok {
+		for n > 0 && names[n-1] == "" {
+			n--
+		}
+	}
+
+	args := make([]string, n)
+	for i, arg := range c.args[:n] {
 		if c.synthetic {
 			// the launch stop has no captured registers, so only known slots get a value
 			args[i] = "?"
@@ -906,7 +942,7 @@ func argValues(name string, c *call, raw bool) []string {
 		return args
 	}
 
-	for i, arg := range c.args {
+	for i, arg := range c.args[:n] {
 		if !c.synthetic {
 			if value, ok := symbolicArg(name, i, arg); ok {
 				args[i] = value

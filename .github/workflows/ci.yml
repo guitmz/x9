@@ -19,6 +19,7 @@ jobs:
           key: syscalls-v1
           restore-keys: syscalls-
       - run: go run ./gen -all -fetch
+      - run: git diff --exit-code
       - run: go build ./...
       - run: go vet ./...
       - uses: golangci/golangci-lint-action@v9
@@ -33,12 +34,6 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version: 1.27
-      - uses: actions/cache@v4
-        with:
-          path: gen/*-syscalls.json
-          key: syscalls-v1
-          restore-keys: syscalls-
-      - run: go run ./gen -all -fetch
       - run: go build ./...
       - run: go vet ./...
       - run: go test ./...
@@ -53,11 +48,5 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version: 1.27
-      - uses: actions/cache@v4
-        with:
-          path: gen/*-syscalls.json
-          key: syscalls-v1
-          restore-keys: syscalls-
-      - run: go run ./gen -all -fetch
       - run: CGO_ENABLED=0 GOOS=linux GOARCH=${{ matrix.goarch }} go build ./...
       - run: CGO_ENABLED=0 GOOS=linux GOARCH=${{ matrix.goarch }} go vet ./...

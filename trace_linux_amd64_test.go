@@ -138,7 +138,7 @@ func TestTraceInitialExec(t *testing.T) {
 	}
 
 	line := strings.TrimSuffix(output.String(), "\n")
-	want := `execve(filename="/bin/true", argv=["/bin/true"], envp=?, ?, ?, ?) = 0`
+	want := `execve(filename="/bin/true", argv=["/bin/true"], envp=?) = 0`
 	if line != want {
 		t.Fatalf("unexpected initial exec in trace %q, want %q", line, want)
 	}
@@ -157,7 +157,7 @@ func TestTraceInitialExec(t *testing.T) {
 	}
 
 	line = strings.TrimSuffix(output.String(), "\n")
-	want = `execve(filename=?, argv=?, envp=?, ?, ?, ?) = 0`
+	want = `execve(filename=?, argv=?, envp=?) = 0`
 	if line != want {
 		t.Fatalf("unexpected raw initial exec in trace %q, want %q", line, want)
 	}
@@ -379,7 +379,7 @@ func TestTraceAttachThreads(t *testing.T) {
 func TestFormatCallArgv(t *testing.T) {
 	c := &call{number: 322, args: [6]uint64{1, 2, 0xdead}, paths: map[int]string{1: "/bin/true"}, argv: []string{"/bin/true", "--", "flag"}}
 	got := formatCall(42, c, 0, false, false)
-	want := `execveat(dfd=0x1, filename="/bin/true", argv=["/bin/true", "--", "flag"], envp=0x0, flags=0x0, 0x0) = 0`
+	want := `execveat(dfd=0x1, filename="/bin/true", argv=["/bin/true", "--", "flag"], envp=0x0, flags=0x0) = 0`
 	if got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
@@ -396,7 +396,7 @@ func TestFormatCall(t *testing.T) {
 func TestFormatCallArgvFallback(t *testing.T) {
 	unreadable := &call{number: 59, args: [6]uint64{0xdead, 0xdead}, paths: map[int]string{}}
 	got := formatCall(42, unreadable, -14, true, false)
-	want := `execve(filename=0xdead, argv=0xdead, envp=0x0, 0x0, 0x0, 0x0) = -14 EFAULT (bad address)`
+	want := `execve(filename=0xdead, argv=0xdead, envp=0x0) = -14 EFAULT (bad address)`
 	if got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
@@ -415,8 +415,7 @@ func TestFormatCallPalette(t *testing.T) {
 		`<dim>dfd=` + reset + `<a0>0x1` + reset + `<dim>, ` + reset +
 		`<dim>filename=` + reset + `<a1>"/missing"` + reset + `<dim>, ` + reset +
 		`<dim>flags=` + reset + `<a2>O_RDONLY` + reset + `<dim>, ` + reset +
-		`<dim>mode=` + reset + `<a0>0x0` + reset + `<dim>, ` + reset +
-		`<a1>0x0` + reset + `<dim>, ` + reset + `<a2>0x0` + reset +
+		`<dim>mode=` + reset + `<a0>0x0` + reset +
 		`<dim>)` + reset + `<dim> = ` + reset + `<err>-2 ENOENT (no such file or directory)` + reset
 	if got != want {
 		t.Fatalf("got %q, want %q", got, want)
@@ -437,16 +436,14 @@ func TestFormatCallMultiline(t *testing.T) {
 		"  dfd = AT_FDCWD,\n" +
 		"  filename = \"/etc/ld.so.cache\",\n" +
 		"  flags = O_RDONLY|O_CLOEXEC,\n" +
-		"  mode = 0x0,\n" +
-		"  0x0,\n" +
-		"  0x0\n" +
+		"  mode = 0x0\n" +
 		") = 3"
 	if got := formatCallWith(palette{}, 42, c, 3, false, false, false, true); got != want {
 		t.Fatalf("multiline got %q, want %q", got, want)
 	}
 
 	// the single line form stays unchanged when the flag is off
-	single := `openat(dfd=AT_FDCWD, filename="/etc/ld.so.cache", flags=O_RDONLY|O_CLOEXEC, mode=0x0, 0x0, 0x0) = 3`
+	single := `openat(dfd=AT_FDCWD, filename="/etc/ld.so.cache", flags=O_RDONLY|O_CLOEXEC, mode=0x0) = 3`
 	if got := formatCallWith(palette{}, 42, c, 3, false, false, false, false); got != single {
 		t.Fatalf("single line got %q, want %q", got, single)
 	}
@@ -523,7 +520,7 @@ func TestFormatJSONCall(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	want := `{"pid":42,"syscall":"openat","args":[{"name":"dfd","value":"AT_FDCWD"},{"name":"filename","value":"\"/missing\""},{"name":"flags","value":"O_RDONLY"},{"name":"mode","value":"0x0"},{"name":"arg4","value":"0x0"},{"name":"arg5","value":"0x0"}],"result":-2,"error":"ENOENT (no such file or directory)"}`
+	want := `{"pid":42,"syscall":"openat","args":[{"name":"dfd","value":"AT_FDCWD"},{"name":"filename","value":"\"/missing\""},{"name":"flags","value":"O_RDONLY"},{"name":"mode","value":"0x0"}],"result":-2,"error":"ENOENT (no such file or directory)"}`
 	if string(got) != want {
 		t.Fatalf("got %s, want %s", got, want)
 	}
@@ -539,12 +536,12 @@ func TestFormatJSONCall(t *testing.T) {
 	}
 }
 
-func TestFormatJSONCallRepeatsNames(t *testing.T) {
+func TestFormatJSONCallNames(t *testing.T) {
 	c := &call{number: 157, args: [6]uint64{1, 2, 3, 4, 5, 6}}
 	got := jsonCallFor(42, c, 0, false, false)
 
-	if len(got.Args) != 6 {
-		t.Fatalf("got %d args, want 6", len(got.Args))
+	if len(got.Args) != 5 {
+		t.Fatalf("got %d args, want 5", len(got.Args))
 	}
 
 	want := []jsonArg{
@@ -553,7 +550,6 @@ func TestFormatJSONCallRepeatsNames(t *testing.T) {
 		{Name: "arg3", Value: "0x3"},
 		{Name: "arg4", Value: "0x4"},
 		{Name: "arg5", Value: "0x5"},
-		{Name: "arg5", Value: "0x6"},
 	}
 
 	for i := range want {
@@ -628,7 +624,7 @@ func TestFlagDecoders(t *testing.T) {
 
 func TestFormatCallBuffer(t *testing.T) {
 	c := &call{number: syscall.SYS_WRITE, args: [6]uint64{1, 0xdead, 3}, buf: `"hi\n"`}
-	want := `write(fd=0x1, buf="hi\n", count=0x3, 0x0, 0x0, 0x0) = 3`
+	want := `write(fd=0x1, buf="hi\n", count=0x3) = 3`
 	if got := formatCall(42, c, 3, false, false); got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
@@ -638,7 +634,7 @@ func TestFormatCallBuffer(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	wantJSON := `{"pid":42,"syscall":"write","args":[{"name":"fd","value":"0x1"},{"name":"buf","value":"\"hi\\n\""},{"name":"count","value":"0x3"},{"name":"arg3","value":"0x0"},{"name":"arg4","value":"0x0"},{"name":"arg5","value":"0x0"}],"result":3}`
+	wantJSON := `{"pid":42,"syscall":"write","args":[{"name":"fd","value":"0x1"},{"name":"buf","value":"\"hi\\n\""},{"name":"count","value":"0x3"}],"result":3}`
 	if string(data) != wantJSON {
 		t.Fatalf("got %s, want %s", data, wantJSON)
 	}

@@ -16,19 +16,16 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version: 1.27
-      - uses: actions/cache@v4
-        with:
-          path: gen/*-syscalls.json
-          key: syscalls-v1
-          restore-keys: syscalls-
-      - run: go run ./gen -all -fetch
       - name: build
+        env:
+          VERSION: ${{ github.ref_name }}
         run: |
           for arch in 386 amd64 arm arm64 loong64 mips mipsle mips64 mips64le ppc64 ppc64le riscv64 s390x; do
-            CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -ldflags "-X main.version=${{ github.ref_name }}" -o dist/x9-linux-$arch .
+            CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -ldflags "-X main.version=$VERSION" -o dist/x9-linux-$arch .
           done
           cd dist && sha256sum * > checksums.txt
       - name: release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${{ github.ref_name }}" dist/* --generate-notes --title "${{ github.ref_name }}"
+          VERSION: ${{ github.ref_name }}
+        run: gh release create "$VERSION" dist/* --generate-notes --title "$VERSION"
