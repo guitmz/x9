@@ -36,6 +36,37 @@ func TestTraceCommand(t *testing.T) {
 	}
 }
 
+func TestTracePathCommand(t *testing.T) {
+	var output bytes.Buffer
+	code, err := trace([]string{"sh", "-c", "exit 5"}, options{
+		filter: "trace=execve",
+		output: &output,
+	})
+	skipIfPtraceDenied(t, err)
+
+	if err != nil || code != 5 {
+		t.Fatalf("trace returned %d and %v", code, err)
+	}
+
+	// the launch report keeps the typed name even though the exec used the resolved path
+	if got := output.String(); !strings.Contains(got, `filename="sh", argv=["sh", "-c", "exit 5"]`) {
+		t.Fatalf("missing PATH launch report in trace %q", got)
+	}
+}
+
+func TestTraceCommandNotFound(t *testing.T) {
+	var output bytes.Buffer
+	code, err := trace([]string{"x9-definitely-not-a-binary"}, options{output: &output})
+	skipIfPtraceDenied(t, err)
+
+	if err == nil || code != 1 {
+		t.Fatalf("trace returned %d and %v, want a launch error", code, err)
+	}
+	if !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("unclear launch error %q", err)
+	}
+}
+
 func TestTraceQuietByDefault(t *testing.T) {
 	var output bytes.Buffer
 	quiet, err := trace([]string{"/bin/sh", "-c", "echo hi"}, options{
@@ -106,8 +137,28 @@ func TestTraceInitialExec(t *testing.T) {
 	}
 
 	line := strings.TrimSuffix(output.String(), "\n")
-	if !strings.HasPrefix(line, `execve(filename="/bin/true", argv=["/bin/true"`) || !strings.HasSuffix(line, ") = 0") {
-		t.Fatalf("unexpected initial exec in trace %q", output.String())
+	want := `execve(filename="/bin/true", argv=["/bin/true"], envp=?, ?, ?, ?) = 0`
+	if line != want {
+		t.Fatalf("unexpected initial exec in trace %q, want %q", line, want)
+	}
+
+	// raw mode never reports the values the launch stop did not capture
+	output.Reset()
+	code, err = trace([]string{"/bin/true"}, options{
+		filter: "trace=execve",
+		raw:    true,
+		output: &output,
+	})
+	skipIfPtraceDenied(t, err)
+
+	if err != nil || code != 0 {
+		t.Fatalf("raw trace returned %d and %v", code, err)
+	}
+
+	line = strings.TrimSuffix(output.String(), "\n")
+	want = `execve(filename=?, argv=?, envp=?, ?, ?, ?) = 0`
+	if line != want {
+		t.Fatalf("unexpected raw initial exec in trace %q, want %q", line, want)
 	}
 }
 
@@ -175,6 +226,27 @@ func TestTraceArgvFullCap(t *testing.T) {
 	}
 	if !strings.Contains(got, `, "arg"], envp=`) {
 		t.Fatalf("missing last argv entry in trace %q", got)
+	}
+}
+
+// TestTraceAttachDeadPID checks that a vanished pid gets a clear error instead of an empty trace.
+func TestTraceAttachDeadPID(t *testing.T) {
+	cmd := exec.Command("/bin/true")
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("run tracee: %v", err)
+	}
+	pid := cmd.Process.Pid
+
+	var output bytes.Buffer
+	code, err := trace(nil, options{pid: pid, output: &output})
+	skipIfPtraceDenied(t, err)
+
+	if err == nil || code != 1 {
+		t.Fatalf("trace returned %d and %v, want a dead pid error", code, err)
+	}
+	message := err.Error()
+	if !strings.Contains(message, strconv.Itoa(pid)) || !strings.Contains(message, "no such process") {
+		t.Fatalf("unclear dead pid error %q for pid %d", message, pid)
 	}
 }
 

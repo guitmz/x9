@@ -21,15 +21,20 @@ type options struct {
 	summary   bool
 	json      bool
 	filter    string
+	filterSet map[string]bool
 	output    io.Writer
 	colour    bool
 	version   bool
 }
 
-// version is overridden at build time with -ldflags "-X main.version=..."
 var version = "dev"
 
 func main() {
+	// the tracer starts its child stopped so it can seize it before exec
+	if len(os.Args) > 2 && os.Args[1] == "__launch" {
+		launch(os.Args[2], os.Args[3:])
+	}
+
 	var opts options
 	var output string
 	flag.IntVar(&opts.pid, "p", 0, "attach to a process")
@@ -95,7 +100,7 @@ func main() {
 	os.Exit(code)
 }
 
-// json goes to stdout so it can be piped, text keeps the strace convention
+// json goes to stdout so it can be piped
 func defaultOutput(asJSON bool) io.Writer {
 	if asJSON {
 		return os.Stdout

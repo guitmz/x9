@@ -5,20 +5,76 @@ package main
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 )
 
+// TestMain handles the hidden launch marker when the test binary is the tracee.
+func TestMain(m *testing.M) {
+	if len(os.Args) > 2 && os.Args[1] == "__launch" {
+		launch(os.Args[2], os.Args[3:])
+	}
+	os.Exit(m.Run())
+}
+
 // skipIfPtraceDenied skips a live trace when the kernel or a policy denies ptrace.
 func skipIfPtraceDenied(t *testing.T, err error) {
 	if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
 		t.Skip("ptrace is unavailable")
+	}
+}
+
+// TestAuditArchs pins every audit identifier to the header source so an arch entry cannot drift.
+// Values come from AUDIT_ARCH_* in /usr/include/linux/audit.h and the EM_* constants in /usr/include/linux/elf-em.h.
+func TestAuditArchs(t *testing.T) {
+	want := map[string]uint32{
+		"386":      0x40000003,
+		"amd64":    0xC000003E,
+		"arm":      0x40000028,
+		"arm64":    0xC00000B7,
+		"loong64":  0xC0000102,
+		"mips":     0x00000008,
+		"mipsle":   0x40000008,
+		"mips64":   0x80000008,
+		"mips64le": 0xC0000008,
+		"ppc64":    0x80000015,
+		"ppc64le":  0xC0000015,
+		"riscv64":  0xC00000F3,
+		"s390x":    0x80000016,
+	}
+	if len(auditArchs) != len(want) {
+		t.Fatalf("auditArchs has %d entries, want %d", len(auditArchs), len(want))
+	}
+	for arch, value := range want {
+		if got := auditArchs[arch]; got != value {
+			t.Errorf("auditArchs[%q] = %#x, want %#x", arch, got, value)
+		}
+	}
+}
+
+// TestThreadIDs checks the task listing and the vanished group fallback.
+func TestThreadIDs(t *testing.T) {
+	tids, err := threadIDs(threadGroup(os.Getpid()))
+	if err != nil {
+		t.Fatalf("list threads: %v", err)
+	}
+	if !slices.Contains(tids, os.Getpid()) {
+		t.Fatalf("thread list %v misses the current pid", tids)
+	}
+
+	// a missing task directory keeps the initial pid as the only task
+	if tids, err := threadIDs(-1); tids != nil || err != nil {
+		t.Fatalf("missing task dir got %v, %v, want nil and nil", tids, err)
 	}
 }
 
@@ -116,6 +172,133 @@ func TestTraceWorkerExec(t *testing.T) {
 	}
 }
 
+// lockedBuffer lets the tracer write while the test reads the same bytes.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) Len() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Len()
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// procState reads the single letter process state from /proc, empty when it cannot.
+func procState(pid int) string {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return ""
+	}
+	// the command name may carry spaces, so the state follows its closing paren
+	i := strings.LastIndexByte(string(data), ')')
+	if i < 0 {
+		return ""
+	}
+	fields := strings.Fields(string(data)[i+1:])
+	if len(fields) == 0 {
+		return ""
+	}
+	return fields[0]
+}
+
+// TestTraceLaunchHold checks that a group stop holds the tracee and the trace until SIGCONT.
+func TestTraceLaunchHold(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	command := fmt.Sprintf("echo $$ > %q; kill -STOP $$; sleep 1; exit 7", pidFile)
+
+	var output lockedBuffer
+	type result struct {
+		code int
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		code, err := trace([]string{"/bin/sh", "-c", command}, options{filter: "trace=kill", output: &output})
+		done <- result{code, err}
+	}()
+
+	var pid int
+	defer func() {
+		if pid != 0 {
+			// a skipped test must not leave a stopped tracee behind
+			_ = syscall.Kill(pid, syscall.SIGCONT)
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+	}()
+
+	checkDone := func() {
+		select {
+		case r := <-done:
+			skipIfPtraceDenied(t, r.err)
+			t.Fatalf("trace returned %d and %v before the group stop", r.code, r.err)
+		default:
+		}
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for pid == 0 {
+		checkDone()
+		if data, err := os.ReadFile(pidFile); err == nil {
+			pid, _ = strconv.Atoi(strings.TrimSpace(string(data)))
+		}
+		if pid == 0 {
+			if time.Now().After(deadline) {
+				t.Skip("tracee did not write its pid")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+
+	// a seized tracee shows t for the ptrace stop, T for a plain group stop
+	state := ""
+	for state != "T" && state != "t" {
+		checkDone()
+		state = procState(pid)
+		if state != "T" && state != "t" {
+			if time.Now().After(deadline) {
+				t.Skipf("tracee did not enter a group stop, last state %q", state)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+
+	before := output.Len()
+	time.Sleep(200 * time.Millisecond)
+	if after := output.Len(); after != before {
+		t.Fatalf("trace grew from %d to %d bytes during the group stop", before, after)
+	}
+	if got := output.String(); !strings.Contains(got, "kill(") {
+		t.Fatalf("missing kill call in trace %q", got)
+	}
+
+	if err := syscall.Kill(pid, syscall.SIGCONT); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case r := <-done:
+		skipIfPtraceDenied(t, r.err)
+		if r.err != nil || r.code != 7 {
+			t.Fatalf("trace returned %d and %v", r.code, r.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("trace did not return after SIGCONT")
+	}
+}
+
 func TestReadStrings(t *testing.T) {
 	if got := readStrings(0, 0); got == nil || len(got) != 0 {
 		t.Fatalf("null argv got %v", got)
@@ -198,6 +381,27 @@ func TestRawArgValues(t *testing.T) {
 	decoded := argValues("execve", c, false)
 	if decoded[0] != `"/bin/true"` || decoded[1] != `["/bin/true"]` {
 		t.Fatalf("decoded values got %q", decoded)
+	}
+}
+
+func TestSyntheticArgValues(t *testing.T) {
+	c := &call{number: 59, synthetic: true, paths: map[int]string{0: "/bin/true"}, argv: []string{"/bin/true"}}
+	want := []string{`"/bin/true"`, `["/bin/true"]`, "?", "?", "?", "?"}
+	if got := argValues("execve", c, false); !slices.Equal(got, want) {
+		t.Fatalf("synthetic values got %q, want %q", got, want)
+	}
+
+	want = []string{"?", "?", "?", "?", "?", "?"}
+	if got := argValues("execve", c, true); !slices.Equal(got, want) {
+		t.Fatalf("synthetic raw values got %q, want %q", got, want)
+	}
+
+	// JSON carries the same placeholders through argValues
+	call := jsonCallFor(1, c, 0, false, false)
+	for i, arg := range call.Args[2:] {
+		if arg.Value != "?" {
+			t.Fatalf("synthetic JSON arg %d got %q, want ?", i+2, arg.Value)
+		}
 	}
 }
 
