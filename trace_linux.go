@@ -5,14 +5,17 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"os/signal"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,21 +26,12 @@ import (
 
 type call struct {
 	number    uint64
-	name      string
 	args      [6]uint64
 	paths     map[int]string
 	argv      []string
 	buf       string
 	start     time.Time
 	synthetic bool
-}
-
-// resolvedName returns the captured name, or the table name for a number captured without one
-func (c *call) resolvedName() string {
-	if c.name != "" {
-		return c.name
-	}
-	return syscallName(c.number)
 }
 
 type task struct {
@@ -89,6 +83,12 @@ func trace(args []string, opts options) (int, error) {
 
 	// main validates the trace= prefix, so split the filter once here
 	opts.filterSet = parseFilter(opts.filter)
+	known := slices.Collect(maps.Values(syscallNames))
+	for name := range opts.filterSet {
+		if !slices.Contains(known, name) {
+			return 1, fmt.Errorf("unknown syscall %q in filter", name)
+		}
+	}
 
 	pid := opts.pid
 	var cmd *exec.Cmd
@@ -171,15 +171,12 @@ func trace(args []string, opts options) (int, error) {
 		if err := ptraceCommand(ptraceSeize, uintptr(pid), uintptr(flags)); err != nil {
 			return 1, fmt.Errorf("seize launch child: %w", err)
 		}
-		// the launch exec is reported from the stop, so its real entry must not report 2x
+		// the launcher's own calls up to its execve are not the user's program, so they stay hidden
 		tasks[pid].launch = true
 
-		// the launch stop is the exec trap, so report the exec call the kernel never shows us
+		// the launcher registers hold its own argv, so the typed command stands in and the exec event or exit reports it
 		if number := syscallNumberOf("execve"); number != 0 {
-			c := &call{number: number, name: "execve", paths: map[int]string{0: args[0]}, argv: args, start: start, synthetic: true}
-			if err := reportCall(opts, pid, c, 0, false, counts, start); err != nil {
-				return 1, err
-			}
+			tasks[pid].call = &call{number: number, paths: map[int]string{0: args[0]}, argv: args, start: start, synthetic: true}
 		}
 
 		// the seize trap drops injected signals, so a real SIGCONT ends the group stop before the child proceeds into the exec
@@ -393,6 +390,9 @@ loop:
 				break
 			}
 			if errno != 0 {
+				if errno == syscall.EIO {
+					return 1, errors.New("x9 needs Linux 5.3 or newer")
+				}
 				return 1, fmt.Errorf("read syscall information: %w", errno)
 			}
 
@@ -404,18 +404,17 @@ loop:
 			switch info[0] {
 			case 1:
 				number := binary.NativeEndian.Uint64(info[24:32])
-				// the launch exec is already reported from the seize stop
-				if t.launch && number == syscallNumberOf("execve") {
-					t.launch = false
+				if t.launch {
+					t.launch = number != syscallNumberOf("execve")
 					break
 				}
 
-				c := &call{number: number, name: syscallName(number), paths: map[int]string{}, start: time.Now()}
+				c := &call{number: number, paths: map[int]string{}, start: time.Now()}
 				for i := range c.args {
 					c.args[i] = binary.NativeEndian.Uint64(info[32+i*8:])
 				}
 
-				name := c.name
+				name := syscallName(number)
 				// raw output never renders paths, argv or buffers, so skip those ptrace reads
 				if !opts.raw {
 					for _, i := range pathArgs[name] {
@@ -429,7 +428,7 @@ loop:
 				}
 				t.call = c
 			case 2:
-				if t.call != nil {
+				if t.call != nil && !t.launch {
 					result := int64(binary.NativeEndian.Uint64(info[24:32]))
 					if !opts.raw {
 						t.call.buf = decodeBuffer(tid, t.call, result)
@@ -438,6 +437,8 @@ loop:
 					if err := reportCall(opts, tid, t.call, result, info[32] != 0, counts, start); err != nil {
 						return 1, err
 					}
+					// only a failed launch exec gets here, and what follows is the launcher exiting
+					t.launch = t.call.synthetic
 					t.call = nil
 				}
 			}
@@ -546,7 +547,7 @@ func threadIDs(tgid int) ([]int, error) {
 }
 
 func reportCall(opts options, tid int, c *call, result int64, failed bool, counts map[string]totals, start time.Time) error {
-	name := c.resolvedName()
+	name := syscallName(c.number)
 	// -Z wins when both filters are given
 	if !matchFilter(opts.filterSet, name) || (opts.failed && !failed) || (opts.passing && !opts.failed && failed) {
 		return nil
@@ -602,7 +603,7 @@ type jsonArg struct {
 }
 
 func jsonCallFor(pid int, c *call, result int64, failed, raw bool) jsonCall {
-	name := c.resolvedName()
+	name := syscallName(c.number)
 	names := argNames[c.number]
 	values := argValues(name, c, raw)
 	args := make([]jsonArg, len(values))
@@ -670,9 +671,35 @@ func wordValue(word []byte) uint64 {
 	return binary.NativeEndian.Uint64(word)
 }
 
-// peekWords reads up to max bytes from a tracee in pointer sized words and stops at the first unreadable word
+// processVMReadv is 0 when the table lacks the call, which leaves only the ptrace path
+var processVMReadv = syscallNumberOf("process_vm_readv")
+
+// iovec keeps both fields as plain words so a tracee address never becomes a Go pointer
+type iovec struct{ base, len uintptr }
+
+// peekWords reads up to max bytes from a tracee and stops at the first unreadable byte
 // When stopAtNUL is set it also stops after the first zero byte
 func peekWords(pid int, addr uintptr, max int64, stopAtNUL bool) []byte {
+	if max <= 0 {
+		return nil
+	}
+
+	// one process_vm_readv replaces a ptrace call per word, a partial read stops at the first unmapped page
+	if processVMReadv != 0 {
+		data := make([]byte, max)
+		local := iovec{uintptr(unsafe.Pointer(&data[0])), uintptr(max)}
+		remote := iovec{addr, uintptr(max)}
+		n, _, errno := syscall.Syscall6(uintptr(processVMReadv), uintptr(pid), uintptr(unsafe.Pointer(&local)), 1, uintptr(unsafe.Pointer(&remote)), 1, 0)
+		runtime.KeepAlive(data)
+		if errno == 0 {
+			data = data[:n]
+			if i := bytes.IndexByte(data, 0); stopAtNUL && i >= 0 {
+				data = data[:i+1]
+			}
+			return data
+		}
+	}
+
 	data := make([]byte, 0, max)
 	for int64(len(data)) < max {
 		var word [wordSize]byte
@@ -717,13 +744,14 @@ const previewSize = 16
 
 // previewCount returns the buffer spec, the bytes to preview, and whether the count outgrew the cap
 func previewCount(c *call, result int64) (bufferSpec, int64, bool) {
-	spec, ok := bufferArgs[c.name]
+	name := syscallName(c.number)
+	spec, ok := bufferArgs[name]
 	if !ok {
 		return spec, 0, false
 	}
 
 	count := int64(c.args[spec.count])
-	switch c.name {
+	switch name {
 	case "read", "pread64", "getrandom":
 		if result <= 0 {
 			return spec, 0, false
@@ -748,16 +776,11 @@ func decodeBuffer(pid int, c *call, result int64) string {
 		return ""
 	}
 
-	preview := fmt.Sprintf("%q", readBytes(pid, c.args[spec.buf], count))
+	preview := fmt.Sprintf("%q", peekWords(pid, uintptr(c.args[spec.buf]), count, false))
 	if marker {
 		preview += "..."
 	}
 	return preview
-}
-
-// readBytes reads up to n bytes from a tracee and stops at the first unreadable word
-func readBytes(pid int, addr uint64, n int64) []byte {
-	return peekWords(pid, uintptr(addr), n, false)
 }
 
 func readStrings(pid int, addr uint64) []string {
@@ -873,12 +896,8 @@ func (p palette) argStyle(i int) string {
 	return p.args[i%len(p.args)]
 }
 
-func formatCall(pid int, c *call, result int64, failed, showPID bool) string {
-	return formatCallWith(palette{}, pid, c, result, failed, showPID, false, false)
-}
-
 func formatCallWith(p palette, pid int, c *call, result int64, failed, showPID, raw, multiline bool) string {
-	name := c.resolvedName()
+	name := syscallName(c.number)
 	names := argNames[c.number]
 	args := argValues(name, c, raw)
 	for i := range args {

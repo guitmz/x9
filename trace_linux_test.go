@@ -263,11 +263,15 @@ func TestTraceLaunchHold(t *testing.T) {
 	}
 
 	// a seized tracee shows t for the ptrace stop, T for a plain group stop
+	// every ptrace stop also shows t, so the kill line must be out before the group stop counts
+	stopped := func(state string) bool {
+		return (state == "T" || state == "t") && strings.Contains(output.String(), "kill(")
+	}
 	state := ""
-	for state != "T" && state != "t" {
+	for !stopped(state) {
 		checkDone()
 		state = procState(pid)
-		if state != "T" && state != "t" {
+		if !stopped(state) {
 			if time.Now().After(deadline) {
 				t.Skipf("tracee did not enter a group stop, last state %q", state)
 			}
@@ -296,6 +300,67 @@ func TestTraceLaunchHold(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("trace did not return after SIGCONT")
+	}
+}
+
+// TestTraceFollowStopCont checks that a followed child stops on SIGSTOP and runs again on SIGCONT
+func TestTraceFollowStopCont(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	command := fmt.Sprintf("sleep 30 & echo $! > %q; wait", pidFile)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := trace([]string{"/bin/sh", "-c", command}, options{follow: true, filter: "trace=kill", output: &lockedBuffer{}})
+		done <- err
+	}()
+
+	var pid int
+	defer func() {
+		if pid != 0 {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+	}()
+
+	waitFor := func(what string, ok func() bool) {
+		for deadline := time.Now().Add(5 * time.Second); !ok(); time.Sleep(5 * time.Millisecond) {
+			select {
+			case err := <-done:
+				skipIfPtraceDenied(t, err)
+				t.Fatalf("trace returned %v while waiting for %s", err, what)
+			default:
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %s", what)
+			}
+		}
+	}
+
+	waitFor("the child pid", func() bool {
+		data, err := os.ReadFile(pidFile)
+		if err == nil {
+			pid, _ = strconv.Atoi(strings.TrimSpace(string(data)))
+		}
+		return pid != 0 && procState(pid) == "S"
+	})
+
+	if err := syscall.Kill(pid, syscall.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+	waitFor("the child to stop", func() bool { s := procState(pid); return s == "T" || s == "t" })
+
+	if err := syscall.Kill(pid, syscall.SIGCONT); err != nil {
+		t.Fatal(err)
+	}
+	waitFor("the child to run again", func() bool { return procState(pid) == "S" })
+
+	_ = syscall.Kill(pid, syscall.SIGKILL)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("trace did not return after the child was killed")
 	}
 }
 
@@ -488,7 +553,7 @@ func TestReportCallPrefixes(t *testing.T) {
 }
 
 func TestPreviewCount(t *testing.T) {
-	read := &call{name: "read", args: [6]uint64{0, 0xdead, 100}}
+	read := &call{number: syscallNumberOf("read"), args: [6]uint64{0, 0xdead, 100}}
 	for _, tc := range []struct {
 		name   string
 		c      *call
@@ -500,17 +565,17 @@ func TestPreviewCount(t *testing.T) {
 		{"read result negative", read, -1, 0, false},
 		{"read short", read, 8, 8, false},
 		{"read over cap", read, 100, previewSize, true},
-		{"write claim", &call{name: "write", args: [6]uint64{1, 0xdead, 5}}, 5, 5, false},
-		{"write zero", &call{name: "write", args: [6]uint64{1, 0xdead}}, 0, 0, false},
-		{"write over cap", &call{name: "write", args: [6]uint64{1, 0xdead, 100}}, 100, previewSize, true},
-		{"write negative", &call{name: "write", args: [6]uint64{1, 0xdead, ^uint64(0)}}, 0, 0, false},
-		{"not a buffer call", &call{name: "close"}, 0, 0, false},
+		{"write claim", &call{number: syscallNumberOf("write"), args: [6]uint64{1, 0xdead, 5}}, 5, 5, false},
+		{"write zero", &call{number: syscallNumberOf("write"), args: [6]uint64{1, 0xdead}}, 0, 0, false},
+		{"write over cap", &call{number: syscallNumberOf("write"), args: [6]uint64{1, 0xdead, 100}}, 100, previewSize, true},
+		{"write negative", &call{number: syscallNumberOf("write"), args: [6]uint64{1, 0xdead, ^uint64(0)}}, 0, 0, false},
+		{"not a buffer call", &call{number: syscallNumberOf("close")}, 0, 0, false},
 	} {
 		spec, got, marker := previewCount(tc.c, tc.result)
 		if got != tc.want || marker != tc.marker {
 			t.Fatalf("%s got %d, %v, want %d, %v", tc.name, got, marker, tc.want, tc.marker)
 		}
-		if want, ok := bufferArgs[tc.c.name]; ok && spec != want {
+		if want, ok := bufferArgs[syscallName(tc.c.number)]; ok && spec != want {
 			t.Fatalf("%s spec got %+v, want %+v", tc.name, spec, want)
 		}
 	}

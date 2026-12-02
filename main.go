@@ -76,6 +76,11 @@ func main() {
 		os.Exit(2)
 	}
 
+	if opts.json && (opts.relative || opts.numbers) {
+		fmt.Fprintln(os.Stderr, "-r and -N do not apply to -j")
+		os.Exit(2)
+	}
+
 	if opts.filter != "" && !strings.HasPrefix(opts.filter, "trace=") {
 		fmt.Fprintln(os.Stderr, "filter must start with trace=")
 		os.Exit(2)

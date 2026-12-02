@@ -421,10 +421,6 @@ func TestFormatCallPalette(t *testing.T) {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 
-	if plain := formatCallWith(palette{}, 42, c, -2, true, true, false, false); plain != formatCall(42, c, -2, true, true) {
-		t.Fatalf("plain palette changed output %q", plain)
-	}
-
 	if success := formatCallWith(p, 42, &call{number: 257, args: [6]uint64{}}, 0, false, false, false, false); !strings.Contains(success, "= "+reset+"<ok>0"+reset) {
 		t.Fatalf("success not marked green %q", success)
 	}
@@ -651,4 +647,9 @@ func TestArchMatches(t *testing.T) {
 	if arch, ok := archMatches(info); ok || arch != 0x40000003 {
 		t.Fatalf("i386 arch accepted as %#x, %v", arch, ok)
 	}
+}
+
+// formatCall renders a call in plain single line text
+func formatCall(pid int, c *call, result int64, failed, showPID bool) string {
+	return formatCallWith(palette{}, pid, c, result, failed, showPID, false, false)
 }
