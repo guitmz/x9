@@ -25,13 +25,14 @@ import (
 )
 
 type call struct {
-	number    uint64
-	args      [6]uint64
-	paths     map[int]string
-	argv      []string
-	buf       string
-	start     time.Time
-	synthetic bool
+	number     uint64
+	args       [6]uint64
+	paths      map[int]string
+	argv       []string
+	buf        string
+	start      time.Time
+	synthetic  bool
+	unfinished bool
 }
 
 type task struct {
@@ -315,6 +316,13 @@ loop:
 			if tid == rootTID {
 				rootCode = exitCode(status)
 			}
+			// a thread that dies inside a call leaves only its captured entry
+			if t.call != nil {
+				t.call.unfinished = true
+				if err := reportCall(opts, tid, t.call, 0, false, counts, start); err != nil {
+					return 1, err
+				}
+			}
 			dead[tid] = true
 			delete(tasks, tid)
 			continue
@@ -592,7 +600,7 @@ type jsonCall struct {
 	PID     int       `json:"pid"`
 	Syscall string    `json:"syscall"`
 	Args    []jsonArg `json:"args"`
-	Result  int64     `json:"result"`
+	Result  *int64    `json:"result"`
 	Error   string    `json:"error,omitempty"`
 }
 
@@ -616,12 +624,16 @@ func jsonCallFor(pid int, c *call, result int64, failed, raw bool) jsonCall {
 		args[i] = jsonArg{Name: label, Value: value}
 	}
 
-	out := jsonCall{PID: pid, Syscall: name, Args: args, Result: result}
-	if failed && result < 0 && result >= -4095 {
-		if raw {
-			out.Error = strconv.FormatInt(-result, 10)
-		} else {
-			out.Error = errnoText(syscall.Errno(-result))
+	out := jsonCall{PID: pid, Syscall: name, Args: args}
+	// an unfinished call has no result and no error
+	if !c.unfinished {
+		out.Result = &result
+		if failed && result < 0 && result >= -4095 {
+			if raw {
+				out.Error = strconv.FormatInt(-result, 10)
+			} else {
+				out.Error = errnoText(syscall.Errno(-result))
+			}
 		}
 	}
 	return out
@@ -922,16 +934,19 @@ func formatCallWith(p palette, pid int, c *call, result int64, failed, showPID, 
 	}
 
 	line := name + open + strings.Join(args, join) + close + p.wrap(p.dim, " = ")
-	text := fmt.Sprintf("%d", result)
-	style := p.ok
-	if failed {
-		style = p.err
-		if !raw && result < 0 && result >= -4095 {
-			text += " " + errnoText(syscall.Errno(-result))
+	if c.unfinished {
+		line += p.wrap(p.dim, "?")
+	} else {
+		text := fmt.Sprintf("%d", result)
+		style := p.ok
+		if failed {
+			style = p.err
+			if !raw && result < 0 && result >= -4095 {
+				text += " " + errnoText(syscall.Errno(-result))
+			}
 		}
+		line += p.wrap(style, text)
 	}
-
-	line += p.wrap(style, text)
 	if showPID {
 		line = p.wrap(p.dim, fmt.Sprintf("[%d]", pid)) + " " + line
 	}

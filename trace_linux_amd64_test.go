@@ -163,6 +163,48 @@ func TestTraceInitialExec(t *testing.T) {
 	}
 }
 
+// TestTraceUnfinishedExit checks that a call still inside a syscall when its thread dies reports an unknown result.
+func TestTraceUnfinishedExit(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		argv []string
+		code int
+		want string
+	}{
+		{"true", []string{"/bin/true"}, 0, `exit_group(error_code=0x0) = ?`},
+		{"exit 7", []string{"/bin/sh", "-c", "exit 7"}, 7, `exit_group(error_code=0x7) = ?`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var output bytes.Buffer
+			code, err := trace(tc.argv, options{filter: "trace=exit_group", output: &output})
+			skipIfPtraceDenied(t, err)
+
+			if err != nil || code != tc.code {
+				t.Fatalf("trace returned %d and %v, output %q", code, err, output.String())
+			}
+
+			line := strings.TrimSuffix(output.String(), "\n")
+			if line != tc.want {
+				t.Fatalf("unexpected last call %q, want %q", line, tc.want)
+			}
+		})
+	}
+
+	// JSON carries no result and no error for the unfinished call
+	var output bytes.Buffer
+	code, err := trace([]string{"/bin/sh", "-c", "exit 7"}, options{filter: "trace=exit_group", json: true, output: &output})
+	skipIfPtraceDenied(t, err)
+
+	if err != nil || code != 7 {
+		t.Fatalf("trace returned %d and %v", code, err)
+	}
+
+	line := strings.TrimSuffix(output.String(), "\n")
+	if !strings.Contains(line, `"result":null`) || strings.Contains(line, `"error"`) {
+		t.Fatalf("unexpected unfinished JSON %q", line)
+	}
+}
+
 func TestTraceExecResult(t *testing.T) {
 	var output bytes.Buffer
 	code, err := trace([]string{"/bin/sh", "-c", "exec /bin/true"}, options{
