@@ -62,6 +62,7 @@ func TestTraceCommandNotFound(t *testing.T) {
 	if err == nil || code != 1 {
 		t.Fatalf("trace returned %d and %v, want a launch error", code, err)
 	}
+
 	if !strings.Contains(err.Error(), "not found") {
 		t.Fatalf("unclear launch error %q", err)
 	}
@@ -362,6 +363,7 @@ func blockedReaders(pid int) int {
 		if err != nil {
 			continue
 		}
+
 		if strings.HasPrefix(string(data), "0 ") {
 			count++
 		}

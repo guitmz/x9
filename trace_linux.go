@@ -397,6 +397,7 @@ loop:
 				dead[tid] = true
 				break
 			}
+
 			if errno != 0 {
 				if errno == syscall.EIO {
 					return 1, errors.New("x9 needs Linux 5.3 or newer")
@@ -703,6 +704,7 @@ func peekWords(pid int, addr uintptr, max int64, stopAtNUL bool) []byte {
 		remote := iovec{addr, uintptr(max)}
 		n, _, errno := syscall.Syscall6(uintptr(processVMReadv), uintptr(pid), uintptr(unsafe.Pointer(&local)), 1, uintptr(unsafe.Pointer(&remote)), 1, 0)
 		runtime.KeepAlive(data)
+
 		if errno == 0 {
 			data = data[:n]
 			if i := bytes.IndexByte(data, 0); stopAtNUL && i >= 0 {

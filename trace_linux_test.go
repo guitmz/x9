@@ -68,6 +68,7 @@ func TestThreadIDs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list threads: %v", err)
 	}
+
 	if !slices.Contains(tids, os.Getpid()) {
 		t.Fatalf("thread list %v misses the current pid", tids)
 	}
@@ -88,6 +89,7 @@ func TestTraceeHelper(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	if err := file.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -145,6 +147,7 @@ func TestTraceeExecHelper(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = syscall.Close(fds[1]) }()
+
 	var buf [1]byte
 	_, _ = syscall.Read(fds[0], buf[:])
 }
@@ -207,6 +210,7 @@ func procState(pid int) string {
 	if i < 0 {
 		return ""
 	}
+
 	fields := strings.Fields(string(data)[i+1:])
 	if len(fields) == 0 {
 		return ""
@@ -224,6 +228,7 @@ func TestTraceLaunchHold(t *testing.T) {
 		code int
 		err  error
 	}
+
 	done := make(chan result, 1)
 	go func() {
 		code, err := trace([]string{"/bin/sh", "-c", command}, options{filter: "trace=kill", output: &output})
@@ -284,6 +289,7 @@ func TestTraceLaunchHold(t *testing.T) {
 	if after := output.Len(); after != before {
 		t.Fatalf("trace grew from %d to %d bytes during the group stop", before, after)
 	}
+
 	if got := output.String(); !strings.Contains(got, "kill(") {
 		t.Fatalf("missing kill call in trace %q", got)
 	}
@@ -380,15 +386,19 @@ func TestDecodeTablesIgnoreUnknownSyscall(t *testing.T) {
 	if _, ok := pathArgs[name]; ok {
 		t.Fatalf("path arguments for %s", name)
 	}
+
 	if _, ok := argvArgs[name]; ok {
 		t.Fatalf("argv argument for %s", name)
 	}
+
 	if _, ok := dirfdArgs[name]; ok {
 		t.Fatalf("dirfd arguments for %s", name)
 	}
+
 	if _, ok := argDecodes[name]; ok {
 		t.Fatalf("argument decodes for %s", name)
 	}
+
 	if got, ok := symbolicArg(name, 0, 0xffffffffffffff9c); ok || got != "" {
 		t.Fatalf("symbolic value %q for %s", got, name)
 	}
@@ -412,6 +422,7 @@ func TestBitNames(t *testing.T) {
 			t.Fatalf("bitNames(%#x) = %q, %v, want no name", value, got, ok)
 		}
 	}
+
 	if got, ok := bitNames([]bitName{{0x1, "BIT_ONE"}}, 0); ok || got != "" {
 		t.Fatalf("empty flag set got %q, %v", got, ok)
 	}
@@ -431,6 +442,7 @@ func TestExitCode(t *testing.T) {
 	if got := exitCode(syscall.WaitStatus(7 << 8)); got != 7 {
 		t.Fatalf("exit status got %d", got)
 	}
+
 	if got := exitCode(syscall.WaitStatus(syscall.SIGTERM)); got != 143 {
 		t.Fatalf("signal status got %d", got)
 	}
@@ -498,12 +510,15 @@ func TestReportCallFilters(t *testing.T) {
 	if run(options{passing: true}, false) == "" {
 		t.Fatal("passing call filtered by -z")
 	}
+
 	if run(options{passing: true}, true) != "" {
 		t.Fatal("failed call kept by -z")
 	}
+
 	if run(options{failed: true}, true) == "" {
 		t.Fatal("failed call filtered by -Z")
 	}
+
 	if run(options{failed: true}, false) != "" {
 		t.Fatal("passing call kept by -Z")
 	}
@@ -511,6 +526,7 @@ func TestReportCallFilters(t *testing.T) {
 	if run(options{failed: true, passing: true}, true) == "" {
 		t.Fatal("failed call filtered by -Z with -z")
 	}
+
 	if run(options{failed: true, passing: true}, false) != "" {
 		t.Fatal("passing call kept with -Z and -z")
 	}
@@ -521,6 +537,7 @@ func TestReportCallFilters(t *testing.T) {
 	if err := reportCall(options{passing: true, summary: true, output: &out}, 1, c, 0, true, counts, now); err != nil {
 		t.Fatal(err)
 	}
+
 	if len(counts) != 0 {
 		t.Fatalf("filtered failed call counted %v", counts)
 	}
@@ -542,6 +559,7 @@ func TestReportCallPrefixes(t *testing.T) {
 	if want := regexp.MustCompile(`^9999 [^\x1b ]+ \[42\] syscall_9999\(`); !want.MatchString(plain) {
 		t.Fatalf("plain prefixes got %q", plain)
 	}
+
 	if strings.Contains(plain, "\x1b") {
 		t.Fatalf("plain text carries escape codes %q", plain)
 	}
@@ -575,6 +593,7 @@ func TestPreviewCount(t *testing.T) {
 		if got != tc.want || marker != tc.marker {
 			t.Fatalf("%s got %d, %v, want %d, %v", tc.name, got, marker, tc.want, tc.marker)
 		}
+
 		if want, ok := bufferArgs[syscallName(tc.c.number)]; ok && spec != want {
 			t.Fatalf("%s spec got %+v, want %+v", tc.name, spec, want)
 		}
@@ -585,12 +604,15 @@ func TestSummaryNumbers(t *testing.T) {
 	if got := percentOf(time.Second, 4*time.Second); got != "25.0" {
 		t.Fatalf("percent got %q", got)
 	}
+
 	if got := percentOf(time.Second, 0); got != "0.0" {
 		t.Fatalf("empty percent got %q", got)
 	}
+
 	if got := usecsPerCall(5*time.Microsecond, 2); got != "3" {
 		t.Fatalf("average got %q", got)
 	}
+
 	if got := usecsPerCall(0, 0); got != "0" {
 		t.Fatalf("empty average got %q", got)
 	}
