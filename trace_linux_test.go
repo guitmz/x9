@@ -68,6 +68,7 @@ func TestThreadIDs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list threads: %v", err)
 	}
+
 	if !slices.Contains(tids, os.Getpid()) {
 		t.Fatalf("thread list %v misses the current pid", tids)
 	}
@@ -88,6 +89,7 @@ func TestTraceeHelper(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	if err := file.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -145,6 +147,7 @@ func TestTraceeExecHelper(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = syscall.Close(fds[1]) }()
+
 	var buf [1]byte
 	_, _ = syscall.Read(fds[0], buf[:])
 }
@@ -207,6 +210,7 @@ func procState(pid int) string {
 	if i < 0 {
 		return ""
 	}
+
 	fields := strings.Fields(string(data)[i+1:])
 	if len(fields) == 0 {
 		return ""
@@ -224,6 +228,7 @@ func TestTraceLaunchHold(t *testing.T) {
 		code int
 		err  error
 	}
+
 	done := make(chan result, 1)
 	go func() {
 		code, err := trace([]string{"/bin/sh", "-c", command}, options{filter: "trace=kill", output: &output})
@@ -263,11 +268,15 @@ func TestTraceLaunchHold(t *testing.T) {
 	}
 
 	// a seized tracee shows t for the ptrace stop, T for a plain group stop
+	// every ptrace stop also shows t, so the kill line must be out before the group stop counts
+	stopped := func(state string) bool {
+		return (state == "T" || state == "t") && strings.Contains(output.String(), "kill(")
+	}
 	state := ""
-	for state != "T" && state != "t" {
+	for !stopped(state) {
 		checkDone()
 		state = procState(pid)
-		if state != "T" && state != "t" {
+		if !stopped(state) {
 			if time.Now().After(deadline) {
 				t.Skipf("tracee did not enter a group stop, last state %q", state)
 			}
@@ -280,6 +289,7 @@ func TestTraceLaunchHold(t *testing.T) {
 	if after := output.Len(); after != before {
 		t.Fatalf("trace grew from %d to %d bytes during the group stop", before, after)
 	}
+
 	if got := output.String(); !strings.Contains(got, "kill(") {
 		t.Fatalf("missing kill call in trace %q", got)
 	}
@@ -299,6 +309,67 @@ func TestTraceLaunchHold(t *testing.T) {
 	}
 }
 
+// TestTraceFollowStopCont checks that a followed child stops on SIGSTOP and runs again on SIGCONT
+func TestTraceFollowStopCont(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	command := fmt.Sprintf("sleep 30 & echo $! > %q; wait", pidFile)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := trace([]string{"/bin/sh", "-c", command}, options{follow: true, filter: "trace=kill", output: &lockedBuffer{}})
+		done <- err
+	}()
+
+	var pid int
+	defer func() {
+		if pid != 0 {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+	}()
+
+	waitFor := func(what string, ok func() bool) {
+		for deadline := time.Now().Add(5 * time.Second); !ok(); time.Sleep(5 * time.Millisecond) {
+			select {
+			case err := <-done:
+				skipIfPtraceDenied(t, err)
+				t.Fatalf("trace returned %v while waiting for %s", err, what)
+			default:
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %s", what)
+			}
+		}
+	}
+
+	waitFor("the child pid", func() bool {
+		data, err := os.ReadFile(pidFile)
+		if err == nil {
+			pid, _ = strconv.Atoi(strings.TrimSpace(string(data)))
+		}
+		return pid != 0 && procState(pid) == "S"
+	})
+
+	if err := syscall.Kill(pid, syscall.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+	waitFor("the child to stop", func() bool { s := procState(pid); return s == "T" || s == "t" })
+
+	if err := syscall.Kill(pid, syscall.SIGCONT); err != nil {
+		t.Fatal(err)
+	}
+	waitFor("the child to run again", func() bool { return procState(pid) == "S" })
+
+	_ = syscall.Kill(pid, syscall.SIGKILL)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("trace did not return after the child was killed")
+	}
+}
+
 func TestReadStrings(t *testing.T) {
 	if got := readStrings(0, 0); got == nil || len(got) != 0 {
 		t.Fatalf("null argv got %v", got)
@@ -315,15 +386,19 @@ func TestDecodeTablesIgnoreUnknownSyscall(t *testing.T) {
 	if _, ok := pathArgs[name]; ok {
 		t.Fatalf("path arguments for %s", name)
 	}
+
 	if _, ok := argvArgs[name]; ok {
 		t.Fatalf("argv argument for %s", name)
 	}
+
 	if _, ok := dirfdArgs[name]; ok {
 		t.Fatalf("dirfd arguments for %s", name)
 	}
+
 	if _, ok := argDecodes[name]; ok {
 		t.Fatalf("argument decodes for %s", name)
 	}
+
 	if got, ok := symbolicArg(name, 0, 0xffffffffffffff9c); ok || got != "" {
 		t.Fatalf("symbolic value %q for %s", got, name)
 	}
@@ -347,6 +422,7 @@ func TestBitNames(t *testing.T) {
 			t.Fatalf("bitNames(%#x) = %q, %v, want no name", value, got, ok)
 		}
 	}
+
 	if got, ok := bitNames([]bitName{{0x1, "BIT_ONE"}}, 0); ok || got != "" {
 		t.Fatalf("empty flag set got %q, %v", got, ok)
 	}
@@ -366,6 +442,7 @@ func TestExitCode(t *testing.T) {
 	if got := exitCode(syscall.WaitStatus(7 << 8)); got != 7 {
 		t.Fatalf("exit status got %d", got)
 	}
+
 	if got := exitCode(syscall.WaitStatus(syscall.SIGTERM)); got != 143 {
 		t.Fatalf("signal status got %d", got)
 	}
@@ -433,12 +510,15 @@ func TestReportCallFilters(t *testing.T) {
 	if run(options{passing: true}, false) == "" {
 		t.Fatal("passing call filtered by -z")
 	}
+
 	if run(options{passing: true}, true) != "" {
 		t.Fatal("failed call kept by -z")
 	}
+
 	if run(options{failed: true}, true) == "" {
 		t.Fatal("failed call filtered by -Z")
 	}
+
 	if run(options{failed: true}, false) != "" {
 		t.Fatal("passing call kept by -Z")
 	}
@@ -446,6 +526,7 @@ func TestReportCallFilters(t *testing.T) {
 	if run(options{failed: true, passing: true}, true) == "" {
 		t.Fatal("failed call filtered by -Z with -z")
 	}
+
 	if run(options{failed: true, passing: true}, false) != "" {
 		t.Fatal("passing call kept with -Z and -z")
 	}
@@ -456,6 +537,7 @@ func TestReportCallFilters(t *testing.T) {
 	if err := reportCall(options{passing: true, summary: true, output: &out}, 1, c, 0, true, counts, now); err != nil {
 		t.Fatal(err)
 	}
+
 	if len(counts) != 0 {
 		t.Fatalf("filtered failed call counted %v", counts)
 	}
@@ -477,6 +559,7 @@ func TestReportCallPrefixes(t *testing.T) {
 	if want := regexp.MustCompile(`^9999 [^\x1b ]+ \[42\] syscall_9999\(`); !want.MatchString(plain) {
 		t.Fatalf("plain prefixes got %q", plain)
 	}
+
 	if strings.Contains(plain, "\x1b") {
 		t.Fatalf("plain text carries escape codes %q", plain)
 	}
@@ -488,7 +571,7 @@ func TestReportCallPrefixes(t *testing.T) {
 }
 
 func TestPreviewCount(t *testing.T) {
-	read := &call{name: "read", args: [6]uint64{0, 0xdead, 100}}
+	read := &call{number: syscallNumberOf("read"), args: [6]uint64{0, 0xdead, 100}}
 	for _, tc := range []struct {
 		name   string
 		c      *call
@@ -500,17 +583,18 @@ func TestPreviewCount(t *testing.T) {
 		{"read result negative", read, -1, 0, false},
 		{"read short", read, 8, 8, false},
 		{"read over cap", read, 100, previewSize, true},
-		{"write claim", &call{name: "write", args: [6]uint64{1, 0xdead, 5}}, 5, 5, false},
-		{"write zero", &call{name: "write", args: [6]uint64{1, 0xdead}}, 0, 0, false},
-		{"write over cap", &call{name: "write", args: [6]uint64{1, 0xdead, 100}}, 100, previewSize, true},
-		{"write negative", &call{name: "write", args: [6]uint64{1, 0xdead, ^uint64(0)}}, 0, 0, false},
-		{"not a buffer call", &call{name: "close"}, 0, 0, false},
+		{"write claim", &call{number: syscallNumberOf("write"), args: [6]uint64{1, 0xdead, 5}}, 5, 5, false},
+		{"write zero", &call{number: syscallNumberOf("write"), args: [6]uint64{1, 0xdead}}, 0, 0, false},
+		{"write over cap", &call{number: syscallNumberOf("write"), args: [6]uint64{1, 0xdead, 100}}, 100, previewSize, true},
+		{"write negative", &call{number: syscallNumberOf("write"), args: [6]uint64{1, 0xdead, ^uint64(0)}}, 0, 0, false},
+		{"not a buffer call", &call{number: syscallNumberOf("close")}, 0, 0, false},
 	} {
-		spec, got, marker := previewCount(tc.c, tc.result)
+		spec, got, marker := previewCount(tc.c, tc.result, previewSize)
 		if got != tc.want || marker != tc.marker {
 			t.Fatalf("%s got %d, %v, want %d, %v", tc.name, got, marker, tc.want, tc.marker)
 		}
-		if want, ok := bufferArgs[tc.c.name]; ok && spec != want {
+
+		if want, ok := bufferArgs[syscallName(tc.c.number)]; ok && spec != want {
 			t.Fatalf("%s spec got %+v, want %+v", tc.name, spec, want)
 		}
 	}
@@ -520,12 +604,15 @@ func TestSummaryNumbers(t *testing.T) {
 	if got := percentOf(time.Second, 4*time.Second); got != "25.0" {
 		t.Fatalf("percent got %q", got)
 	}
+
 	if got := percentOf(time.Second, 0); got != "0.0" {
 		t.Fatalf("empty percent got %q", got)
 	}
+
 	if got := usecsPerCall(5*time.Microsecond, 2); got != "3" {
 		t.Fatalf("average got %q", got)
 	}
+
 	if got := usecsPerCall(0, 0); got != "0" {
 		t.Fatalf("empty average got %q", got)
 	}

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 )
 
 // syscallSource maps a GOARCH to its syscall table slug.
@@ -137,7 +138,7 @@ func fetchTable(slug, path string) error {
 }
 
 func download(url string) ([]byte, error) {
-	resp, err := http.Get(url)
+	resp, err := (&http.Client{Timeout: 30 * time.Second}).Get(url)
 	if err != nil {
 		return nil, err
 	}

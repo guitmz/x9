@@ -16,6 +16,8 @@ type options struct {
 	failed    bool
 	passing   bool
 	raw       bool
+	hexDump   bool
+	showFD    bool
 	multiline bool
 	numbers   bool
 	relative  bool
@@ -45,6 +47,7 @@ func main() {
 
 	var opts options
 	var output string
+	var noColour bool
 	flag.IntVar(&opts.pid, "p", 0, "attach to a process")
 	flag.BoolVar(&opts.version, "V", false, "print version and exit")
 	flag.BoolVar(&opts.follow, "f", false, "follow child processes")
@@ -52,11 +55,14 @@ func main() {
 	flag.BoolVar(&opts.failed, "Z", false, "show failed calls")
 	flag.BoolVar(&opts.passing, "z", false, "show passing calls")
 	flag.BoolVar(&opts.raw, "R", false, "show raw hex values")
+	flag.BoolVar(&opts.hexDump, "x", false, "dump buffers longer than 16 bytes in hex")
+	flag.BoolVar(&opts.showFD, "y", false, "show file descriptor targets")
 	flag.BoolVar(&opts.multiline, "m", false, "print one argument per line")
 	flag.BoolVar(&opts.numbers, "N", false, "prefix calls with the syscall number")
 	flag.BoolVar(&opts.relative, "r", false, "prefix calls with time since start")
 	flag.BoolVar(&opts.summary, "c", false, "show syscall counts and total time")
 	flag.BoolVar(&opts.json, "j", false, "print calls as JSON lines")
+	flag.BoolVar(&noColour, "no-color", false, "disable colour output")
 	flag.StringVar(&opts.filter, "e", "", "show named calls such as trace=openat,close")
 	flag.StringVar(&output, "o", "", "write trace to a file")
 	flag.Usage = func() {
@@ -76,6 +82,11 @@ func main() {
 		os.Exit(2)
 	}
 
+	if opts.json && (opts.relative || opts.numbers) {
+		fmt.Fprintln(os.Stderr, "-r and -N do not apply to -j")
+		os.Exit(2)
+	}
+
 	if opts.filter != "" && !strings.HasPrefix(opts.filter, "trace=") {
 		fmt.Fprintln(os.Stderr, "filter must start with trace=")
 		os.Exit(2)
@@ -92,7 +103,7 @@ func main() {
 	}
 
 	// escape codes would break machine parsing of JSON lines
-	opts.colour = !opts.json && colourEnabled(opts.output)
+	opts.colour = !noColour && !opts.json && colourEnabled(opts.output)
 	code, err := trace(args, opts)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -117,10 +128,6 @@ func defaultOutput(asJSON bool) io.Writer {
 }
 
 func colourEnabled(w io.Writer) bool {
-	if os.Getenv("NO_COLOR") != "" {
-		return false
-	}
-
 	file, ok := w.(*os.File)
 	if !ok {
 		return false

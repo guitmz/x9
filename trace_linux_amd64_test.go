@@ -36,6 +36,42 @@ func TestTraceCommand(t *testing.T) {
 	}
 }
 
+func TestTraceHexDumpAndFD(t *testing.T) {
+	path := t.TempDir() + "/payload"
+	if err := os.WriteFile(path, bytes.Repeat([]byte{0, 0xff}, 10), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	var output bytes.Buffer
+	code, err := trace([]string{"cat", path}, options{
+		filter: "trace=read,close", hexDump: true, showFD: true, output: &output,
+	})
+	skipIfPtraceDenied(t, err)
+
+	if err != nil || code != 0 {
+		t.Fatalf("trace returned %d and %v", code, err)
+	}
+
+	lines := strings.Split(output.String(), "\n")
+	var dump, closeFD bool
+	for i, line := range lines {
+		if !strings.Contains(line, " -> "+strconv.Quote(path)) {
+			continue
+		}
+
+		if strings.HasPrefix(line, "read(") && i+1 < len(lines) && strings.HasPrefix(lines[i+1], "00000000  00 ff 00 ff") {
+			dump = true
+		}
+
+		if strings.HasPrefix(line, "close(") {
+			closeFD = true
+		}
+	}
+	if !dump || !closeFD {
+		t.Fatalf("missing dump or close target in trace %q", output.String())
+	}
+}
+
 func TestTracePathCommand(t *testing.T) {
 	var output bytes.Buffer
 	code, err := trace([]string{"sh", "-c", "exit 5"}, options{
@@ -62,6 +98,7 @@ func TestTraceCommandNotFound(t *testing.T) {
 	if err == nil || code != 1 {
 		t.Fatalf("trace returned %d and %v, want a launch error", code, err)
 	}
+
 	if !strings.Contains(err.Error(), "not found") {
 		t.Fatalf("unclear launch error %q", err)
 	}
@@ -160,6 +197,48 @@ func TestTraceInitialExec(t *testing.T) {
 	want = `execve(filename=?, argv=?, envp=?) = 0`
 	if line != want {
 		t.Fatalf("unexpected raw initial exec in trace %q, want %q", line, want)
+	}
+}
+
+// TestTraceUnfinishedExit checks that a call still inside a syscall when its thread dies reports an unknown result.
+func TestTraceUnfinishedExit(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		argv []string
+		code int
+		want string
+	}{
+		{"true", []string{"/bin/true"}, 0, `exit_group(error_code=0x0) = ?`},
+		{"exit 7", []string{"/bin/sh", "-c", "exit 7"}, 7, `exit_group(error_code=0x7) = ?`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var output bytes.Buffer
+			code, err := trace(tc.argv, options{filter: "trace=exit_group", output: &output})
+			skipIfPtraceDenied(t, err)
+
+			if err != nil || code != tc.code {
+				t.Fatalf("trace returned %d and %v, output %q", code, err, output.String())
+			}
+
+			line := strings.TrimSuffix(output.String(), "\n")
+			if line != tc.want {
+				t.Fatalf("unexpected last call %q, want %q", line, tc.want)
+			}
+		})
+	}
+
+	// JSON carries no result and no error for the unfinished call
+	var output bytes.Buffer
+	code, err := trace([]string{"/bin/sh", "-c", "exit 7"}, options{filter: "trace=exit_group", json: true, output: &output})
+	skipIfPtraceDenied(t, err)
+
+	if err != nil || code != 7 {
+		t.Fatalf("trace returned %d and %v", code, err)
+	}
+
+	line := strings.TrimSuffix(output.String(), "\n")
+	if !strings.Contains(line, `"result":null`) || strings.Contains(line, `"error"`) {
+		t.Fatalf("unexpected unfinished JSON %q", line)
 	}
 }
 
@@ -320,6 +399,7 @@ func blockedReaders(pid int) int {
 		if err != nil {
 			continue
 		}
+
 		if strings.HasPrefix(string(data), "0 ") {
 			count++
 		}
@@ -419,10 +499,6 @@ func TestFormatCallPalette(t *testing.T) {
 		`<dim>)` + reset + `<dim> = ` + reset + `<err>-2 ENOENT (no such file or directory)` + reset
 	if got != want {
 		t.Fatalf("got %q, want %q", got, want)
-	}
-
-	if plain := formatCallWith(palette{}, 42, c, -2, true, true, false, false); plain != formatCall(42, c, -2, true, true) {
-		t.Fatalf("plain palette changed output %q", plain)
 	}
 
 	if success := formatCallWith(p, 42, &call{number: 257, args: [6]uint64{}}, 0, false, false, false, false); !strings.Contains(success, "= "+reset+"<ok>0"+reset) {
@@ -651,4 +727,9 @@ func TestArchMatches(t *testing.T) {
 	if arch, ok := archMatches(info); ok || arch != 0x40000003 {
 		t.Fatalf("i386 arch accepted as %#x, %v", arch, ok)
 	}
+}
+
+// formatCall renders a call in plain single line text
+func formatCall(pid int, c *call, result int64, failed, showPID bool) string {
+	return formatCallWith(palette{}, pid, c, result, failed, showPID, false, false)
 }
