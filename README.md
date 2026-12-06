@@ -1,6 +1,6 @@
 # x9
 
-*X9 (xis nove) is [Brazilian Portuguese slang for a snitch](https://www.urbandictionary.com/define.php?term=X9), which fits a tracer that tells you what a program is doing.*
+*X9 (xis nove) is [Brazilian Portuguese slang for a snitch](https://en.wiktionary.org/wiki/X9), which fits a tracer that tells you what a program is doing.*
 
 A syscall tracer written in Go for Linux on every Go architecture. 
 
