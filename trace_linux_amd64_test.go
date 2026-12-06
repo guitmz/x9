@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"io"
 	"os"
 	"os/exec"
 	"regexp"
@@ -36,15 +37,41 @@ func TestTraceCommand(t *testing.T) {
 	}
 }
 
+func TestTraceHexDumpHelper(t *testing.T) {
+	path := os.Getenv("X9_HEXDUMP_PAYLOAD")
+	if path == "" {
+		t.Skip("helper for TestTraceHexDumpAndFD")
+	}
+
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := io.ReadFull(file, make([]byte, 20)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestTraceHexDumpAndFD(t *testing.T) {
 	path := t.TempDir() + "/payload"
 	if err := os.WriteFile(path, bytes.Repeat([]byte{0, 0xff}, 10), 0600); err != nil {
 		t.Fatal(err)
 	}
 
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("X9_HEXDUMP_PAYLOAD", path)
+
 	var output bytes.Buffer
-	code, err := trace([]string{"cat", path}, options{
-		filter: "trace=read,close", hexDump: true, showFD: true, output: &output,
+	code, err := trace([]string{self, "-test.run=^TestTraceHexDumpHelper$"}, options{
+		filter: "trace=read,close", follow: true, hexDump: true, showFD: true, output: &output,
 	})
 	skipIfPtraceDenied(t, err)
 
@@ -58,6 +85,7 @@ func TestTraceHexDumpAndFD(t *testing.T) {
 		if !strings.Contains(line, " -> "+strconv.Quote(path)) {
 			continue
 		}
+		_, line, _ = strings.Cut(line, " ")
 
 		if strings.HasPrefix(line, "read(") && i+1 < len(lines) && strings.HasPrefix(lines[i+1], "00000000  00 ff 00 ff") {
 			dump = true
