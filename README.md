@@ -1,5 +1,7 @@
 # x9
 
+*X9 (xis nove) is [Brazilian Portuguese slang for a snitch](https://www.urbandictionary.com/define.php?term=X9), which fits a tracer that tells you what a program is doing.*
+
 A syscall tracer written in Go for Linux on every Go architecture. 
 
 x9 started as a reimplementation of [grace](https://github.com/liamg/grace). I wanted its readable output plus some fixes and since I run [syscall.sh](https://syscall.sh) and its [API](https://api.syscall.sh), the kernel tables became the natural data source for the per architecture tables here.
