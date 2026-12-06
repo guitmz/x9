@@ -36,6 +36,42 @@ func TestTraceCommand(t *testing.T) {
 	}
 }
 
+func TestTraceHexDumpAndFD(t *testing.T) {
+	path := t.TempDir() + "/payload"
+	if err := os.WriteFile(path, bytes.Repeat([]byte{0, 0xff}, 10), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	var output bytes.Buffer
+	code, err := trace([]string{"cat", path}, options{
+		filter: "trace=read,close", hexDump: true, showFD: true, output: &output,
+	})
+	skipIfPtraceDenied(t, err)
+
+	if err != nil || code != 0 {
+		t.Fatalf("trace returned %d and %v", code, err)
+	}
+
+	lines := strings.Split(output.String(), "\n")
+	var dump, closeFD bool
+	for i, line := range lines {
+		if !strings.Contains(line, " -> "+strconv.Quote(path)) {
+			continue
+		}
+
+		if strings.HasPrefix(line, "read(") && i+1 < len(lines) && strings.HasPrefix(lines[i+1], "00000000  00 ff 00 ff") {
+			dump = true
+		}
+
+		if strings.HasPrefix(line, "close(") {
+			closeFD = true
+		}
+	}
+	if !dump || !closeFD {
+		t.Fatalf("missing dump or close target in trace %q", output.String())
+	}
+}
+
 func TestTracePathCommand(t *testing.T) {
 	var output bytes.Buffer
 	code, err := trace([]string{"sh", "-c", "exit 5"}, options{

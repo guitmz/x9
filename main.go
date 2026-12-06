@@ -16,6 +16,8 @@ type options struct {
 	failed    bool
 	passing   bool
 	raw       bool
+	hexDump   bool
+	showFD    bool
 	multiline bool
 	numbers   bool
 	relative  bool
@@ -53,6 +55,8 @@ func main() {
 	flag.BoolVar(&opts.failed, "Z", false, "show failed calls")
 	flag.BoolVar(&opts.passing, "z", false, "show passing calls")
 	flag.BoolVar(&opts.raw, "R", false, "show raw hex values")
+	flag.BoolVar(&opts.hexDump, "x", false, "dump buffers longer than 16 bytes in hex")
+	flag.BoolVar(&opts.showFD, "y", false, "show file descriptor targets")
 	flag.BoolVar(&opts.multiline, "m", false, "print one argument per line")
 	flag.BoolVar(&opts.numbers, "N", false, "prefix calls with the syscall number")
 	flag.BoolVar(&opts.relative, "r", false, "prefix calls with time since start")

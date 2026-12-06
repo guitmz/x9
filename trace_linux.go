@@ -7,6 +7,7 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,8 +29,11 @@ type call struct {
 	number     uint64
 	args       [6]uint64
 	paths      map[int]string
+	fds        [6]string
+	resultFD   string
 	argv       []string
 	buf        string
+	dump       string
 	start      time.Time
 	synthetic  bool
 	unfinished bool
@@ -426,6 +430,20 @@ loop:
 				name := syscallName(number)
 				// raw output never renders paths, argv or buffers, so skip those ptrace reads
 				if !opts.raw {
+					if opts.hexDump && !opts.summary && (name == "write" || name == "pwrite64") {
+						c.buf, c.dump = decodeBuffer(tid, c, 0, true)
+					}
+
+					if opts.showFD && !opts.summary {
+						for i, label := range argNames[number] {
+							switch label {
+							case "fd", "dfd", "epfd", "oldfd", "newfd", "olddfd", "newdfd", "from_dfd", "to_dfd", "mountdirfd",
+								"fd_in", "fd_out", "fdin", "fdout", "in_fd", "out_fd", "pidfd", "ufd", "group_fd", "fanotify_fd", "fs_fd", "ruleset_fd", "quotactl_fd":
+								c.fds[i] = fdTarget(tid, int32(c.args[i]))
+							}
+						}
+					}
+
 					for _, i := range pathArgs[name] {
 						c.paths[i] = readString(tid, c.args[i])
 					}
@@ -439,11 +457,18 @@ loop:
 			case 2:
 				if t.call != nil && !t.launch {
 					result := int64(binary.NativeEndian.Uint64(info[24:32]))
+					failed := info[32] != 0
 					if !opts.raw {
-						t.call.buf = decodeBuffer(tid, t.call, result)
+						if t.call.buf == "" {
+							t.call.buf, t.call.dump = decodeBuffer(tid, t.call, result, opts.hexDump && !opts.summary)
+						}
+
+						if opts.showFD && !opts.summary && !failed && result >= 0 && returnsFD(t.call) {
+							t.call.resultFD = fdTarget(tid, int32(result))
+						}
 					}
 
-					if err := reportCall(opts, tid, t.call, result, info[32] != 0, counts, start); err != nil {
+					if err := reportCall(opts, tid, t.call, result, failed, counts, start); err != nil {
 						return 1, err
 					}
 					// only a failed launch exec gets here, and what follows is the launcher exiting
@@ -592,17 +617,23 @@ func reportCall(opts options, tid int, c *call, result int64, failed bool, count
 		prefix += p.wrap(p.dim, time.Since(start).String()) + " "
 	}
 
-	_, err := fmt.Fprintln(opts.output, prefix+formatCallWith(p, tid, c, result, failed, opts.follow, opts.raw, opts.multiline))
+	line := prefix + formatCallWith(p, tid, c, result, failed, opts.follow, opts.raw, opts.multiline)
+	if c.dump != "" {
+		line += "\n" + colourDump(p, c.dump)
+	}
+	_, err := fmt.Fprintln(opts.output, line)
 	return err
 }
 
 // jsonCall is the per call model written as one JSON line
 type jsonCall struct {
-	PID     int       `json:"pid"`
-	Syscall string    `json:"syscall"`
-	Args    []jsonArg `json:"args"`
-	Result  *int64    `json:"result"`
-	Error   string    `json:"error,omitempty"`
+	PID      int       `json:"pid"`
+	Syscall  string    `json:"syscall"`
+	Args     []jsonArg `json:"args"`
+	Result   *int64    `json:"result"`
+	Error    string    `json:"error,omitempty"`
+	FDTarget string    `json:"fd_target,omitempty"`
+	HexDump  string    `json:"hexdump,omitempty"`
 }
 
 // jsonArg is one argument entry
@@ -625,7 +656,7 @@ func jsonCallFor(pid int, c *call, result int64, failed, raw bool) jsonCall {
 		args[i] = jsonArg{Name: label, Value: value}
 	}
 
-	out := jsonCall{PID: pid, Syscall: name, Args: args}
+	out := jsonCall{PID: pid, Syscall: name, Args: args, FDTarget: c.resultFD, HexDump: c.dump}
 	// an unfinished call has no result and no error
 	if !c.unfinished {
 		out.Result = &result
@@ -757,7 +788,7 @@ func readString(pid int, addr uint64) string {
 const previewSize = 16
 
 // previewCount returns the buffer spec, the bytes to preview, and whether the count outgrew the cap
-func previewCount(c *call, result int64) (bufferSpec, int64, bool) {
+func previewCount(c *call, result, limit int64) (bufferSpec, int64, bool) {
 	name := syscallName(c.number)
 	spec, ok := bufferArgs[name]
 	if !ok {
@@ -777,24 +808,65 @@ func previewCount(c *call, result int64) (bufferSpec, int64, bool) {
 		return spec, 0, false
 	}
 
-	if count > previewSize {
-		return spec, previewSize, true
+	if count > limit {
+		return spec, limit, true
 	}
 	return spec, count, false
 }
 
 // decodeBuffer renders a short preview of the buffer a call moved
-func decodeBuffer(pid int, c *call, result int64) string {
-	spec, count, marker := previewCount(c, result)
-	if count == 0 {
-		return ""
+func decodeBuffer(pid int, c *call, result int64, dump bool) (string, string) {
+	limit := int64(previewSize)
+	if dump {
+		limit = 4096
 	}
 
-	preview := fmt.Sprintf("%q", peekWords(pid, uintptr(c.args[spec.buf]), count, false))
-	if marker {
+	spec, count, truncated := previewCount(c, result, limit)
+	if count == 0 {
+		return "", ""
+	}
+
+	data := peekWords(pid, uintptr(c.args[spec.buf]), count, false)
+	if dump && len(data) > previewSize {
+		output := strings.TrimSuffix(hex.Dump(data), "\n")
+		if truncated || int64(len(data)) < count {
+			output += "\n..."
+		}
+		return fmt.Sprintf("%#x", c.args[spec.buf]), output
+	}
+
+	preview := fmt.Sprintf("%q", data)
+	if truncated || dump && int64(len(data)) < count {
 		preview += "..."
 	}
-	return preview
+	return preview, ""
+}
+
+func fdTarget(pid int, fd int32) string {
+	if fd == -100 {
+		return "AT_FDCWD"
+	}
+
+	if fd < 0 {
+		return ""
+	}
+	target, _ := os.Readlink(fmt.Sprintf("/proc/%d/fd/%d", pid, fd))
+	return target
+}
+
+func returnsFD(c *call) bool {
+	switch syscallName(c.number) {
+	case "open", "openat", "openat2", "creat", "open_by_handle_at",
+		"dup", "dup2", "dup3", "socket", "accept", "accept4", "eventfd", "eventfd2",
+		"signalfd", "signalfd4", "timerfd_create", "epoll_create", "epoll_create1",
+		"inotify_init", "inotify_init1", "fanotify_init", "memfd_create", "memfd_secret",
+		"pidfd_open", "pidfd_getfd", "userfaultfd", "io_uring_setup", "perf_event_open",
+		"mq_open", "open_tree", "fsopen", "fsmount", "fspick":
+		return true
+	case "fcntl", "fcntl64":
+		return c.args[1] == syscall.F_DUPFD || c.args[1] == syscall.F_DUPFD_CLOEXEC
+	}
+	return false
 }
 
 func readStrings(pid int, addr uint64) []string {
@@ -905,6 +977,23 @@ func (p palette) wrap(style, text string) string {
 	return style + text + reset
 }
 
+func colourDump(p palette, dump string) string {
+	if p.dim == "" {
+		return dump
+	}
+
+	lines := strings.Split(dump, "\n")
+	for i, line := range lines {
+		offset, columns, _ := strings.Cut(line, "  ")
+		hexBytes, ascii, ok := strings.Cut(columns, "|")
+		lines[i] = p.wrap(p.dim, offset)
+		if ok {
+			lines[i] += "  " + p.wrap(p.err, hexBytes) + p.wrap(p.args[0], "|"+ascii)
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
 // argStyle cycles through three styles so next argument values differ
 func (p palette) argStyle(i int) string {
 	return p.args[i%len(p.args)]
@@ -940,6 +1029,10 @@ func formatCallWith(p palette, pid int, c *call, result int64, failed, showPID, 
 		line += p.wrap(p.dim, "?")
 	} else {
 		text := fmt.Sprintf("%d", result)
+		if c.resultFD != "" && !raw {
+			text += " -> " + strconv.Quote(c.resultFD)
+		}
+
 		style := p.ok
 		if failed {
 			style = p.err
@@ -974,6 +1067,7 @@ func argValues(name string, c *call, raw bool) []string {
 		}
 		args[i] = fmt.Sprintf("%#x", arg)
 	}
+
 	if raw {
 		return args
 	}
@@ -987,6 +1081,14 @@ func argValues(name string, c *call, raw bool) []string {
 
 		if path, ok := c.paths[i]; ok && path != "" {
 			args[i] = fmt.Sprintf("%q", path)
+		}
+
+		if target := c.fds[i]; target != "" {
+			if target == "AT_FDCWD" {
+				args[i] = target
+			} else {
+				args[i] = fmt.Sprintf("%d -> %q", int32(arg), target)
+			}
 		}
 
 		if spec, ok := bufferArgs[name]; ok && spec.buf == i && c.buf != "" {
