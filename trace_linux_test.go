@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-// TestMain handles the hidden launch marker when the test binary is the tracee.
+// test binary doubles as the tracee via __launch
 func TestMain(m *testing.M) {
 	if len(os.Args) > 2 && os.Args[1] == "__launch" {
 		launch(os.Args[2], os.Args[3:])
@@ -27,15 +27,15 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// skipIfPtraceDenied skips a live trace when the kernel or a policy denies ptrace.
+// skip when ptrace is denied
 func skipIfPtraceDenied(t *testing.T, err error) {
 	if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
 		t.Skip("ptrace is unavailable")
 	}
 }
 
-// TestAuditArchs pins every audit identifier to the header source so an arch entry cannot drift.
-// Values come from AUDIT_ARCH_* in /usr/include/linux/audit.h and the EM_* constants in /usr/include/linux/elf-em.h.
+// pin the audit ids so an arch entry can't drift.
+// from AUDIT_ARCH_* in linux/audit.h, EM_* in linux/elf-em.h
 func TestAuditArchs(t *testing.T) {
 	want := map[string]uint32{
 		"386":      0x40000003,
@@ -62,7 +62,7 @@ func TestAuditArchs(t *testing.T) {
 	}
 }
 
-// TestThreadIDs checks the task listing and the vanished group fallback.
+// task listing + vanished group fallback
 func TestThreadIDs(t *testing.T) {
 	tids, err := threadIDs(threadGroup(os.Getpid()))
 	if err != nil {
@@ -73,13 +73,13 @@ func TestThreadIDs(t *testing.T) {
 		t.Fatalf("thread list %v misses the current pid", tids)
 	}
 
-	// a missing task directory keeps the initial pid as the only task
+	// missing task dir, keep the initial pid
 	if tids, err := threadIDs(-1); tids != nil || err != nil {
 		t.Fatalf("missing task dir got %v, %v, want nil and nil", tids, err)
 	}
 }
 
-// TestTraceeHelper runs inside the traced test binary so tracer and tracee share bitness.
+// runs inside the traced binary, same bitness
 func TestTraceeHelper(t *testing.T) {
 	if os.Getenv("X9_TRACEE") != "1" {
 		t.Skip("helper for TestTraceSelfExec")
@@ -102,13 +102,13 @@ func TestTraceSelfExec(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// trace starts the child from the current environment, so the marker reaches it
+	// child inherits the env, so the marker reaches it
 	t.Setenv("X9_TRACEE", "1")
 
 	var output bytes.Buffer
 	code, err := trace([]string{self, "-test.run=TestTraceeHelper"}, options{
 		filter: "trace=openat",
-		follow: true, // the Go tracee runs on runtime threads the tracer must follow
+		follow: true, // go tracee, follow its runtime threads
 		output: &output,
 	})
 	skipIfPtraceDenied(t, err)
@@ -122,7 +122,7 @@ func TestTraceSelfExec(t *testing.T) {
 	}
 }
 
-// TestTraceeExecHelper execs the test binary from a worker thread so the kernel reports the exec under a new leader tid.
+// exec from a worker thread, kernel reports it under a new leader tid
 func TestTraceeExecHelper(t *testing.T) {
 	if os.Getenv("X9_TRACEE_EXEC") != "1" {
 		t.Skip("helper for TestTraceWorkerExec")
@@ -133,7 +133,7 @@ func TestTraceeExecHelper(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// one P keeps the exec goroutine off the leader until the leader blocks
+	// one P keeps the exec off the leader thread
 	runtime.GOMAXPROCS(1)
 	go func() {
 		if err := syscall.Exec(self, []string{self, "-test.run=TestTraceeHelper"}, os.Environ()); err != nil {
@@ -141,7 +141,7 @@ func TestTraceeExecHelper(t *testing.T) {
 		}
 	}()
 
-	// a blocking read parks the leader in the kernel so the goroutine execs from another thread
+	// park the leader so the goroutine execs elsewhere
 	var fds [2]int
 	if err := syscall.Pipe2(fds[:], syscall.O_CLOEXEC); err != nil {
 		t.Fatal(err)
@@ -158,14 +158,13 @@ func TestTraceWorkerExec(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// the helper execs the test binary again, which runs the exit 7 helper
 	t.Setenv("X9_TRACEE_EXEC", "1")
 	t.Setenv("X9_TRACEE", "1")
 
 	var output bytes.Buffer
 	code, err := trace([]string{self, "-test.run=TestTraceeExecHelper"}, options{
 		filter: "trace=execve",
-		follow: true, // the Go tracee runs on runtime threads the tracer must follow
+		follow: true, // go tracee, follow its runtime threads
 		output: &output,
 	})
 	skipIfPtraceDenied(t, err)
@@ -175,7 +174,7 @@ func TestTraceWorkerExec(t *testing.T) {
 	}
 }
 
-// lockedBuffer lets the tracer write while the test reads the same bytes.
+// mutex guarded buffer
 type lockedBuffer struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
@@ -199,13 +198,13 @@ func (b *lockedBuffer) String() string {
 	return b.buf.String()
 }
 
-// procState reads the single letter process state from /proc, empty when it cannot.
+// state letter from /proc/pid/stat
 func procState(pid int) string {
 	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
 	if err != nil {
 		return ""
 	}
-	// the command name may carry spaces, so the state follows its closing paren
+	// comm may contain spaces, state follows the ')'
 	i := strings.LastIndexByte(string(data), ')')
 	if i < 0 {
 		return ""
@@ -218,7 +217,7 @@ func procState(pid int) string {
 	return fields[0]
 }
 
-// TestTraceLaunchHold checks that a group stop holds the tracee and the trace until SIGCONT.
+// group stop holds tracee and trace until SIGCONT
 func TestTraceLaunchHold(t *testing.T) {
 	pidFile := filepath.Join(t.TempDir(), "pid")
 	command := fmt.Sprintf("echo $$ > %q; kill -STOP $$; sleep 1; exit 7", pidFile)
@@ -238,7 +237,7 @@ func TestTraceLaunchHold(t *testing.T) {
 	var pid int
 	defer func() {
 		if pid != 0 {
-			// a skipped test must not leave a stopped tracee behind
+			// don't leave a stopped tracee on skip
 			_ = syscall.Kill(pid, syscall.SIGCONT)
 			_ = syscall.Kill(pid, syscall.SIGKILL)
 		}
@@ -267,8 +266,7 @@ func TestTraceLaunchHold(t *testing.T) {
 		}
 	}
 
-	// a seized tracee shows t for the ptrace stop, T for a plain group stop
-	// every ptrace stop also shows t, so the kill line must be out before the group stop counts
+	// t is ptrace stop, T is plain group stop. Kill line must be out before we count the stop
 	stopped := func(state string) bool {
 		return (state == "T" || state == "t") && strings.Contains(output.String(), "kill(")
 	}
@@ -309,7 +307,7 @@ func TestTraceLaunchHold(t *testing.T) {
 	}
 }
 
-// TestTraceFollowStopCont checks that a followed child stops on SIGSTOP and runs again on SIGCONT
+// followed child, SIGSTOP stops it, SIGCONT resumes
 func TestTraceFollowStopCont(t *testing.T) {
 	pidFile := filepath.Join(t.TempDir(), "pid")
 	command := fmt.Sprintf("sleep 30 & echo $! > %q; wait", pidFile)
@@ -374,14 +372,14 @@ func TestReadStrings(t *testing.T) {
 	if got := readStrings(0, 0); got == nil || len(got) != 0 {
 		t.Fatalf("null argv got %v", got)
 	}
-	// an unreachable pointer array means the real pointer should stay visible
+	// unreadable vector, keep the raw pointer
 	if got := readStrings(0, 1); got != nil {
 		t.Fatalf("unreadable argv vector got %v", got)
 	}
 }
 
 func TestDecodeTablesIgnoreUnknownSyscall(t *testing.T) {
-	// tables are keyed by name so a number with no name decodes nothing on any arch
+	// keyed by name, unknown numbers decode nothing
 	name := syscallName(^uint64(0))
 	if _, ok := pathArgs[name]; ok {
 		t.Fatalf("path arguments for %s", name)
@@ -416,7 +414,6 @@ func TestBitNames(t *testing.T) {
 		}
 	}
 
-	// unknown bits and an empty set with no zero name stay raw
 	for _, value := range []uint64{0x4, 0x3 | 0x8} {
 		if got, ok := bitNames(bits, value); ok || got != "" {
 			t.Fatalf("bitNames(%#x) = %q, %v, want no name", value, got, ok)
@@ -432,7 +429,6 @@ func TestErrnoText(t *testing.T) {
 	if got := errnoText(syscall.ENOENT); got != "ENOENT (no such file or directory)" {
 		t.Fatalf("errnoText(ENOENT) = %q", got)
 	}
-	// an errno outside the table falls back to the kernel message
 	if got, want := errnoText(syscall.Errno(0x1234)), syscall.Errno(0x1234).Error(); got != want {
 		t.Fatalf("errnoText(unknown) = %q, want %q", got, want)
 	}
@@ -531,7 +527,7 @@ func TestReportCallFilters(t *testing.T) {
 		t.Fatal("passing call kept with -Z and -z")
 	}
 
-	// a call dropped by the filter must also stay out of the summary counts
+	// filtered calls stay out of the counts too
 	counts := map[string]totals{}
 	var out bytes.Buffer
 	if err := reportCall(options{passing: true, summary: true, output: &out}, 1, c, 0, true, counts, now); err != nil {

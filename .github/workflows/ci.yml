@@ -12,7 +12,7 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version: 1.27
-      # Kernel tables rarely change, so a cache can serve stale data until the key is bumped by hand
+      # bump the key by hand when the tables change
       - uses: actions/cache@v6
         with:
           path: gen/*-syscalls.json

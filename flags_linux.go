@@ -8,7 +8,6 @@ import (
 	"syscall"
 )
 
-// atFDCWD is the dirfd value that names the working directory.
 const atFDCWD = -100
 
 var dirfdArgs = map[string][]int{
@@ -18,14 +17,13 @@ var dirfdArgs = map[string][]int{
 	"statx": {0}, "openat2": {0},
 }
 
-// bitName is one bit in a flag word.
 type bitName struct {
 	bit  uint64
 	name string
 }
 
 // O_SYNC includes O_DSYNC so it must come before O_DSYNC.
-// An empty name masks the access mode field that the following entries name.
+// an empty name masks the access mode field
 var openFlagBits = []bitName{
 	{syscall.O_ACCMODE, ""},
 	{syscall.O_RDONLY, "O_RDONLY"},
@@ -55,7 +53,7 @@ var protBits = []bitName{
 	{syscall.PROT_GROWSUP, "PROT_GROWSUP"},
 }
 
-// MAP_STACK, MAP_HUGETLB and MAP_32BIT are omitted because not every 32 bit target defines them.
+// no MAP_STACK/HUGETLB/32BIT, not on every 32 bit target
 var mmapFlagBits = []bitName{
 	{0, "MAP_FILE"},
 	{syscall.MAP_SHARED, "MAP_SHARED"},
@@ -104,7 +102,7 @@ var waitBits = []bitName{
 	{syscall.WCONTINUED, "WCONTINUED"},
 }
 
-// fcntl commands are values, not bit masks.
+// values, not bit masks
 var fcntlCmds = map[uint64]string{
 	syscall.F_DUPFD:         "F_DUPFD",
 	syscall.F_DUPFD_CLOEXEC: "F_DUPFD_CLOEXEC",
@@ -128,7 +126,7 @@ var fcntlCmds = map[uint64]string{
 	syscall.F_NOTIFY:        "F_NOTIFY",
 }
 
-// arch_prctl codes are values, not bit masks.
+// values, not bit masks
 var archPrctlCodes = map[uint64]string{
 	0x1001: "ARCH_SET_GS",
 	0x1002: "ARCH_SET_FS",
@@ -136,14 +134,13 @@ var archPrctlCodes = map[uint64]string{
 	0x1004: "ARCH_GET_GS",
 }
 
-// argDecode names the argument that carries a flag word or a value code.
 type argDecode struct {
 	index  int
 	bits   []bitName
 	values map[uint64]string
 }
 
-// argument indexes are from the amd64 layout
+// amd64 arg layout
 var argDecodes = map[string][]argDecode{
 	"open":       {{1, openFlagBits, nil}},
 	"openat":     {{2, openFlagBits, nil}},
@@ -155,16 +152,15 @@ var argDecodes = map[string][]argDecode{
 	"arch_prctl": {{0, nil, archPrctlCodes}},
 }
 
-// s390x passes the stack first and the clone flags second
+// s390x, flags in arg1
 func init() {
 	if runtime.GOARCH == "s390x" {
 		argDecodes["clone"] = []argDecode{{1, cloneBits, nil}}
 	}
 }
 
-// symbolicArg names the working directory for dirfd arguments and decodes flag words.
 func symbolicArg(name string, index int, value uint64) (string, bool) {
-	// a dirfd is an int, so the upper half of the register can be zero
+	// dirfd is an int, upper register half may be zero
 	for _, i := range dirfdArgs[name] {
 		if i == index && int32(value) == atFDCWD {
 			return "AT_FDCWD", true
@@ -187,12 +183,12 @@ func symbolicArg(name string, index int, value uint64) (string, bool) {
 	return "", false
 }
 
-// bitNames spells a flag set and reports false when unknown bits remain.
+// false when unknown bits remain
 func bitNames(bits []bitName, value uint64) (string, bool) {
 	var names []string
 	rest := value
 
-	// a leading empty name masks a field whose names follow
+	// leading empty name = field mask
 	var field uint64
 	if len(bits) > 0 && bits[0].name == "" {
 		field = bits[0].bit
@@ -230,7 +226,7 @@ func bitNames(bits []bitName, value uint64) (string, bool) {
 	return strings.Join(names, "|"), true
 }
 
-// errnoNames covers the common errors so a failed call shows its kernel name.
+// common errnos, so failures show the kernel name
 var errnoNames = map[syscall.Errno]string{
 	syscall.EPERM:        "EPERM",
 	syscall.ENOENT:       "ENOENT",
@@ -275,7 +271,6 @@ var errnoNames = map[syscall.Errno]string{
 	syscall.EOPNOTSUPP:   "EOPNOTSUPP",
 }
 
-// errnoText names a failed call result and keeps the kernel message.
 func errnoText(err syscall.Errno) string {
 	if name, ok := errnoNames[err]; ok {
 		return name + " (" + err.Error() + ")"

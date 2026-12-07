@@ -112,7 +112,7 @@ func TestTracePathCommand(t *testing.T) {
 		t.Fatalf("trace returned %d and %v", code, err)
 	}
 
-	// the launch report keeps the typed name even though the exec used the resolved path
+	// report keeps the typed name, not the resolved path
 	if got := output.String(); !strings.Contains(got, `filename="sh", argv=["sh", "-c", "exit 5"]`) {
 		t.Fatalf("missing PATH launch report in trace %q", got)
 	}
@@ -156,7 +156,6 @@ func TestTraceQuietByDefault(t *testing.T) {
 		t.Fatalf("missing write buffer in trace %q", output.String())
 	}
 
-	// the same print goes to the terminal with -F and never reaches the buffer
 	output.Reset()
 	code, err := trace([]string{"/bin/sh", "-c", "echo hi"}, options{
 		forward: true,
@@ -208,7 +207,7 @@ func TestTraceInitialExec(t *testing.T) {
 		t.Fatalf("unexpected initial exec in trace %q, want %q", line, want)
 	}
 
-	// raw mode never reports the values the launch stop did not capture
+	// raw, launch stop captured nothing
 	output.Reset()
 	code, err = trace([]string{"/bin/true"}, options{
 		filter: "trace=execve",
@@ -228,7 +227,7 @@ func TestTraceInitialExec(t *testing.T) {
 	}
 }
 
-// TestTraceUnfinishedExit checks that a call still inside a syscall when its thread dies reports an unknown result.
+// dies mid syscall, result reported as ?
 func TestTraceUnfinishedExit(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -255,7 +254,7 @@ func TestTraceUnfinishedExit(t *testing.T) {
 		})
 	}
 
-	// JSON carries no result and no error for the unfinished call
+	// unfinished JSON, null result no error
 	var output bytes.Buffer
 	code, err := trace([]string{"/bin/sh", "-c", "exit 7"}, options{filter: "trace=exit_group", json: true, output: &output})
 	skipIfPtraceDenied(t, err)
@@ -282,7 +281,6 @@ func TestTraceExecResult(t *testing.T) {
 		t.Fatalf("trace returned %d and %v", code, err)
 	}
 
-	// the launch exec and the shell exec both report
 	got := output.String()
 	if strings.Count(got, "execve(") != 2 || !strings.Contains(got, ") = 0\n") {
 		t.Fatalf("unexpected exec result in trace %q", got)
@@ -294,7 +292,7 @@ func TestTraceExecResult(t *testing.T) {
 }
 
 func TestTraceArgvTruncation(t *testing.T) {
-	// the launch call has a short argv, so the shell must exec a long argv itself
+	// the shell execs the long argv itself
 	command := "exec /bin/true" + strings.Repeat(" arg", 70)
 
 	var output bytes.Buffer
@@ -314,7 +312,7 @@ func TestTraceArgvTruncation(t *testing.T) {
 }
 
 func TestTraceArgvFullCap(t *testing.T) {
-	// 64 entries fill the list with no truncation, the next word is the NULL terminator
+	// 64 entries fill the list, next word is NULL
 	command := "exec /bin/true" + strings.Repeat(" arg", 63)
 
 	var output bytes.Buffer
@@ -338,7 +336,7 @@ func TestTraceArgvFullCap(t *testing.T) {
 	}
 }
 
-// TestTraceAttachDeadPID checks that a vanished pid gets a clear error instead of an empty trace.
+// vanished pid, clear error not an empty trace
 func TestTraceAttachDeadPID(t *testing.T) {
 	cmd := exec.Command("/bin/true")
 	if err := cmd.Run(); err != nil {
@@ -380,13 +378,13 @@ func TestTraceAttach(t *testing.T) {
 	}
 }
 
-// TestTraceeThreadHelper parks two worker threads on a pipe read while the leader sleeps, so attach meets a thread group.
+// park two threads on a pipe so attach meets a thread group
 func TestTraceeThreadHelper(t *testing.T) {
 	if os.Getenv("X9_TRACEE_THREADS") != "1" {
 		t.Skip("helper for TestTraceAttachThreads")
 	}
 
-	// keep the leader on this goroutine so its exit status is the process status
+	// keep the leader here for the exit status
 	runtime.LockOSThread()
 
 	var fds [2]int
@@ -399,10 +397,10 @@ func TestTraceeThreadHelper(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			// the blocking read keeps this goroutine on its own OS thread
+			// blocking read = own OS thread
 			var buf [1]byte
 			_, _ = syscall.Read(fds[0], buf[:])
-			// a fresh call after attach names this thread in the trace
+			// fresh call so attach names this thread
 			_ = syscall.Getpid()
 		}()
 	}
@@ -413,7 +411,7 @@ func TestTraceeThreadHelper(t *testing.T) {
 	os.Exit(7)
 }
 
-// blockedReaders counts tasks of pid waiting in read, syscall 0 on amd64.
+// tasks of pid blocked in read (syscall 0 on amd64)
 func blockedReaders(pid int) int {
 	dir := "/proc/" + strconv.Itoa(pid) + "/task"
 	entries, err := os.ReadDir(dir)
@@ -448,7 +446,7 @@ func TestTraceAttachThreads(t *testing.T) {
 	}
 	defer func() { _ = cmd.Wait() }()
 
-	// wait for two real threads, so attaching meets every one of them
+	// wait for two real threads
 	pid := cmd.Process.Pid
 	deadline := time.Now().Add(2 * time.Second)
 	for blockedReaders(pid) < 2 {
@@ -546,7 +544,6 @@ func TestFormatCallMultiline(t *testing.T) {
 		t.Fatalf("multiline got %q, want %q", got, want)
 	}
 
-	// the single line form stays unchanged when the flag is off
 	single := `openat(dfd=AT_FDCWD, filename="/etc/ld.so.cache", flags=O_RDONLY|O_CLOEXEC, mode=0x0) = 3`
 	if got := formatCallWith(palette{}, 42, c, 3, false, false, false, false); got != single {
 		t.Fatalf("single line got %q, want %q", got, single)
@@ -560,19 +557,18 @@ func TestSymbolicArgs(t *testing.T) {
 		t.Fatalf("missing symbolic values %q", got)
 	}
 
-	// the kernel reads a dirfd as an int, so the upper register half can be zero
+	// dirfd is an int, upper half may be zero
 	short := &call{number: 257, args: [6]uint64{0xffffff9c, 0x1, syscall.O_RDONLY}}
 	if got := formatCall(42, short, 0, false, false); !strings.Contains(got, "dfd=AT_FDCWD") {
 		t.Fatalf("32 bit dirfd not symbolic %q", got)
 	}
 
-	// unknown flag bits fall back to the raw value
 	unknown := &call{number: 257, args: [6]uint64{0, 0x1, 0x80000000}}
 	if got := formatCall(42, unknown, 0, false, false); !strings.Contains(got, "flags=0x80000000") {
 		t.Fatalf("unknown flags not left raw %q", got)
 	}
 
-	// the dirfd and flag tables must not leak into other syscalls
+	// tables must not leak into other calls
 	reader := &call{number: 0, args: [6]uint64{0xffffffffffffff9c}}
 	if got := formatCall(42, reader, -9, true, false); !strings.Contains(got, "read(fd=0xffffffffffffff9c,") {
 		t.Fatalf("unexpected read rendering %q", got)
@@ -629,7 +625,6 @@ func TestFormatJSONCall(t *testing.T) {
 		t.Fatalf("got %s, want %s", got, want)
 	}
 
-	// a successful call carries no error field
 	ok, err := json.Marshal(jsonCallFor(42, &call{number: 3}, 7, false, false))
 	if err != nil {
 		t.Fatal(err)
@@ -677,7 +672,7 @@ func TestOpenFlagBits(t *testing.T) {
 		}
 	}
 
-	// both access mode bits set is invalid, even beside a known flag
+	// both accmode bits set = invalid
 	for _, value := range []uint64{syscall.O_ACCMODE, syscall.O_ACCMODE | syscall.O_CLOEXEC} {
 		if got, ok := bitNames(openFlagBits, value); ok || got != "" {
 			t.Fatalf("invalid access mode %#x decoded to %q", value, got)
@@ -709,7 +704,6 @@ func TestFlagDecoders(t *testing.T) {
 		}
 	}
 
-	// unknown bits and unknown values stay raw
 	for _, tc := range []struct {
 		name  string
 		index int
@@ -757,7 +751,7 @@ func TestArchMatches(t *testing.T) {
 	}
 }
 
-// formatCall renders a call in plain single line text
+// plain single line formatCall
 func formatCall(pid int, c *call, result int64, failed, showPID bool) string {
 	return formatCallWith(palette{}, pid, c, result, failed, showPID, false, false)
 }

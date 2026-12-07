@@ -32,7 +32,7 @@ type options struct {
 
 var version = "dev"
 
-// the launcher must exec from the leader thread, the only one the tracer seizes
+// exec has to run on the leader thread
 func init() {
 	if len(os.Args) > 2 && os.Args[1] == "__launch" {
 		runtime.LockOSThread()
@@ -40,7 +40,7 @@ func init() {
 }
 
 func main() {
-	// the tracer starts its child stopped so it can seize it before exec
+	// child stops itself so we can seize it before exec
 	if len(os.Args) > 2 && os.Args[1] == "__launch" {
 		launch(os.Args[2], os.Args[3:])
 	}
@@ -102,7 +102,7 @@ func main() {
 		opts.output = file
 	}
 
-	// escape codes would break machine parsing of JSON lines
+	// no escapes in JSON lines
 	opts.colour = !noColour && !opts.json && colourEnabled(opts.output)
 	code, err := trace(args, opts)
 	if err != nil {
@@ -119,7 +119,7 @@ func main() {
 	os.Exit(code)
 }
 
-// json goes to stdout so it can be piped
+// json goes to stdout, it pipes clean
 func defaultOutput(asJSON bool) io.Writer {
 	if asJSON {
 		return os.Stdout

@@ -16,8 +16,8 @@ import (
 	"time"
 )
 
-// syscallSource maps a GOARCH to its syscall table slug.
-// mips and mipsle share the o32 table while mips64 and mips64le share the n64 table.
+// GOARCH -> syscall.sh slug
+// mips/mipsle share o32, mips64/mips64le share n64
 var syscallSource = map[string]string{
 	"386":      "x86",
 	"amd64":    "x64",

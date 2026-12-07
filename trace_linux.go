@@ -51,7 +51,7 @@ type totals struct {
 	duration      time.Duration
 }
 
-// launch runs in the hidden child. It stops itself so the tracer can seize it, then execs the resolved path
+// hidden child. Stop ourselves, then exec the resolved path
 func launch(path string, args []string) {
 	if err := syscall.Kill(os.Getpid(), syscall.SIGSTOP); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -73,7 +73,7 @@ const (
 	ptraceEventStop      = 0x80
 )
 
-// ptraceCommand issues a ptrace request whose address argument is 0, data carries the seize flags
+// ptrace request with addr 0, flags in data
 func ptraceCommand(request, pid, data uintptr) error {
 	_, _, errno := syscall.Syscall6(syscall.SYS_PTRACE, request, pid, 0, data, 0, 0)
 	if errno != 0 {
@@ -86,7 +86,6 @@ func trace(args []string, opts options) (int, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	// main validates the trace= prefix, so split the filter once here
 	opts.filterSet = parseFilter(opts.filter)
 	known := slices.Collect(maps.Values(syscallNames))
 	for name := range opts.filterSet {
@@ -98,7 +97,7 @@ func trace(args []string, opts options) (int, error) {
 	pid := opts.pid
 	var cmd *exec.Cmd
 	if pid == 0 {
-		// the launcher execs the resolved path while the typed name stays in the reported argv
+		// exec the resolved path, report the typed name
 		path, err := exec.LookPath(args[0])
 		if err != nil {
 			return 1, err
@@ -108,12 +107,11 @@ func trace(args []string, opts options) (int, error) {
 		if err != nil {
 			return 1, err
 		}
-		// the launcher stops itself so the tracer can seize it before exec
 		cmd = exec.Command(self, append([]string{"__launch", path}, args...)...)
-		// a quiet tracee keeps its prints out of the trace
+		// keep tracee prints out of the trace
 		if opts.forward {
 			cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-			// keep tracee prints out of the JSON stream on stdout
+			// keep tracee prints off the stdout JSON stream
 			if opts.json && opts.output == os.Stdout {
 				cmd.Stdout = os.Stderr
 			}
@@ -130,9 +128,8 @@ func trace(args []string, opts options) (int, error) {
 	}
 
 	tasks := map[int]*task{pid: {}}
-	// the root exit status comes from the thread group leader, which is the launched pid in launch mode
+	// root exit status comes from the group leader
 	rootTID := pid
-	// entries stay for the trace lifetime, clear them if a long follow trace of a forking server ever matters
 	dead := map[int]bool{}
 	defer func() {
 		for tid, t := range tasks {
@@ -152,7 +149,7 @@ func trace(args []string, opts options) (int, error) {
 
 	var status syscall.WaitStatus
 	if cmd != nil {
-		// reap the launcher SIGSTOP, seize the stopped child, then continue it into the exec
+		// reap the SIGSTOP, seize, continue into exec
 		for {
 			_, err := syscall.Wait4(pid, &status, syscall.WUNTRACED, nil)
 			if err == syscall.EINTR {
@@ -176,15 +173,15 @@ func trace(args []string, opts options) (int, error) {
 		if err := ptraceCommand(ptraceSeize, uintptr(pid), uintptr(flags)); err != nil {
 			return 1, fmt.Errorf("seize launch child: %w", err)
 		}
-		// the launcher's own calls up to its execve are not the user's program, so they stay hidden
+		// the launcher's own calls stay hidden
 		tasks[pid].launch = true
 
-		// the launcher registers hold its own argv, so the typed command stands in and the exec event or exit reports it
+		// registers hold the launcher argv, so report the typed command
 		if number := syscallNumberOf("execve"); number != 0 {
 			tasks[pid].call = &call{number: number, paths: map[int]string{0: args[0]}, argv: args, start: start, synthetic: true}
 		}
 
-		// the seize trap drops injected signals, so a real SIGCONT ends the group stop before the child proceeds into the exec
+		// seize drops injected signals, so send a real SIGCONT
 		if err := syscall.Kill(pid, syscall.SIGCONT); err != nil {
 			return 1, err
 		}
@@ -194,8 +191,7 @@ func trace(args []string, opts options) (int, error) {
 		}
 		tasks[pid].stopped = false
 	} else {
-		// seize and interrupt every thread, then repeat until a pass finds no new tid.
-		// stopped threads cannot create another, so an empty pass means the group converged
+		// interrupt each thread, repeat until a pass adds none (stopped threads can't spawn)
 		tgid := threadGroup(pid)
 		rootTID = tgid
 		seized := map[int]bool{}
@@ -213,7 +209,7 @@ func trace(args []string, opts options) (int, error) {
 
 				if err := ptraceCommand(ptraceSeize, uintptr(tid), uintptr(flags)); err != nil {
 					if errors.Is(err, syscall.ESRCH) {
-						// the thread exited before attach reached it
+						// thread exited before we reached it
 						continue
 					}
 					return 1, fmt.Errorf("attach to thread %d: %w", tid, err)
@@ -241,7 +237,7 @@ func trace(args []string, opts options) (int, error) {
 				}
 
 				if err != nil || !st.Stopped() {
-					// the thread left the group before its interrupt stop could be reaped
+					// thread left before its stop was reaped
 					continue
 				}
 
@@ -253,12 +249,11 @@ func trace(args []string, opts options) (int, error) {
 			}
 		}
 
-		// a vanished pid leaves no task to seize, so name it instead of tracing nothing
+		// vanished pid, say so instead of tracing nothing
 		if len(seized) == 0 {
 			return 1, fmt.Errorf("attach to %d: no such process", pid)
 		}
 
-		// every thread is stopped now, resume them under the options set at seize
 		for tid, t := range tasks {
 			if err := syscall.PtraceSyscall(tid, 0); err != nil && !errors.Is(err, syscall.ESRCH) {
 				return 1, fmt.Errorf("resume thread %d: %w", tid, err)
@@ -267,7 +262,7 @@ func trace(args []string, opts options) (int, error) {
 		}
 	}
 
-	// Ctrl-C detaches an attach trace so the summary still prints, a launched child gets it from the terminal
+	// Ctrl C detaches attach traces so the summary still prints
 	interrupted := make(chan os.Signal, 1)
 	children := make(chan os.Signal, 1)
 	signal.Notify(interrupted, syscall.SIGINT)
@@ -286,7 +281,7 @@ loop:
 				if cmd != nil {
 					continue
 				}
-				// stop every running thread so the deferred detach releases it
+				// stop running threads so deferred detach works
 				for tid, t := range tasks {
 					if !t.stopped && ptraceCommand(ptraceInterrupt, uintptr(tid), 0) == nil {
 						_, err := syscall.Wait4(tid, &status, syscall.WALL, nil)
@@ -311,7 +306,7 @@ loop:
 			if !status.Stopped() {
 				continue
 			}
-			// the initial stop can be reaped before the parent fork event names the child
+			// initial stop may arrive before the fork event names the child
 			t = &task{}
 			tasks[tid] = t
 		}
@@ -320,7 +315,7 @@ loop:
 			if tid == rootTID {
 				rootCode = exitCode(status)
 			}
-			// a thread that dies inside a call leaves only its captured entry
+			// died mid call, report what we captured
 			if t.call != nil {
 				t.call.unfinished = true
 				if err := reportCall(opts, tid, t.call, 0, false, counts, start); err != nil {
@@ -342,10 +337,10 @@ loop:
 		cause := status.TrapCause()
 		switch {
 		case event == ptraceEventStop:
-			// a seized tracee reports a group stop as an event stop carrying the stop signal, other event stops carry SIGTRAP
+			// group stop arrives as an event stop with the stop signal
 			switch status.StopSignal() {
 			case syscall.SIGSTOP, syscall.SIGTSTP, syscall.SIGTTIN, syscall.SIGTTOU:
-				// keep the group stopped until SIGCONT arrives
+				// hold the group stop until SIGCONT
 				if err := ptraceCommand(ptraceListen, uintptr(tid), 0); err != nil && !errors.Is(err, syscall.ESRCH) {
 					return 1, err
 				}
@@ -354,7 +349,7 @@ loop:
 		case cause == syscall.PTRACE_EVENT_CLONE || cause == syscall.PTRACE_EVENT_FORK || cause == syscall.PTRACE_EVENT_VFORK:
 			child, err := syscall.PtraceGetEventMsg(tid)
 			if errors.Is(err, syscall.ESRCH) {
-				// the thread was killed before its child event could be read
+				// killed before the child event was read
 				continue
 			}
 
@@ -366,10 +361,10 @@ loop:
 				tasks[int(child)] = &task{}
 			}
 		case cause == syscall.PTRACE_EVENT_EXEC:
-			// a non leader thread execs under the leader tid and reports its old tid here
+			// non leader exec reports its old tid in the msg
 			msg, err := syscall.PtraceGetEventMsg(tid)
 			if errors.Is(err, syscall.ESRCH) {
-				// the thread was killed before its exec event could be read
+				// died before the exec event
 				continue
 			}
 
@@ -378,12 +373,12 @@ loop:
 			}
 
 			if old := tasks[int(msg)]; msg != 0 && int(msg) != tid && old != nil {
-				// move the pending execve call to the tid the kernel now reports
+				// move the pending execve to the new tid
 				tasks[tid] = old
 				delete(tasks, int(msg))
 				t = old
 			}
-			// a successful execve reports this event in place of its syscall exit
+			// exec event replaces the syscall exit
 			if t.call != nil {
 				if err := reportCall(opts, tid, t.call, 0, false, counts, start); err != nil {
 					return 1, err
@@ -392,10 +387,11 @@ loop:
 			}
 		case cause > 0:
 		case status.StopSignal() == syscall.SIGTRAP|0x80:
+			// the kernel fills a struct ptrace_syscall_info, 88 bytes on 64 bit and less on 32 bit, so a fixed 88 byte buffer always fits
 			var info [88]byte
 			_, _, errno := syscall.Syscall6(syscall.SYS_PTRACE, ptraceGetSyscallInfo, uintptr(tid), uintptr(len(info)), uintptr(unsafe.Pointer(&info[0])), 0, 0)
 			if errno == syscall.ESRCH {
-				// the thread is already dead but its exit event is still queued, keep the task so the exit sets rootCode
+				// dead but exit event queued, keep task for rootCode
 				t.call = nil
 				t.dying = true
 				dead[tid] = true
@@ -404,14 +400,14 @@ loop:
 
 			if errno != 0 {
 				if errno == syscall.EIO {
-					return 1, errors.New("x9 needs Linux 5.3 or newer")
+					return 1, errors.New("needs Linux 5.3+")
 				}
 				return 1, fmt.Errorf("read syscall information: %w", errno)
 			}
 
 			arch, ok := archMatches(info[:])
 			if !ok {
-				return 1, fmt.Errorf("tracee arch %d does not match the tracer %d, mixed arch tracing is not supported", arch, auditArchs[runtime.GOARCH])
+				return 1, fmt.Errorf("tracee arch %#x != tracer arch %#x", arch, auditArchs[runtime.GOARCH])
 			}
 
 			switch info[0] {
@@ -428,7 +424,7 @@ loop:
 				}
 
 				name := syscallName(number)
-				// raw output never renders paths, argv or buffers, so skip those ptrace reads
+				// raw mode, skip the ptrace reads
 				if !opts.raw {
 					if opts.hexDump && !opts.summary && (name == "write" || name == "pwrite64") {
 						c.buf, c.dump = decodeBuffer(tid, c, 0, true)
@@ -449,7 +445,7 @@ loop:
 					}
 
 					if i, ok := argvArgs[name]; ok {
-						// envp stays a raw pointer, its size is unbounded and not really useful
+						// envp stays raw, unbounded and not useful
 						c.argv = readStrings(tid, c.args[i])
 					}
 				}
@@ -477,7 +473,7 @@ loop:
 				}
 			}
 		default:
-			// group stop signals are raised again here, add suppression if external stops must pass through
+			// group stop signals pass through here
 			sig = int(status.StopSignal())
 		}
 		if !t.dying {
@@ -532,7 +528,6 @@ loop:
 	return rootCode, nil
 }
 
-// statusValue reads a numeric field from /proc/<pid>/status
 func statusValue(pid int, key string) (int, bool) {
 	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
 	if err != nil {
@@ -551,7 +546,6 @@ func statusValue(pid int, key string) (int, bool) {
 	return 0, false
 }
 
-// threadGroup returns the leader tid for a thread or the tid itself
 func threadGroup(pid int) int {
 	if tgid, ok := statusValue(pid, "Tgid"); ok && tgid > 0 {
 		return tgid
@@ -559,11 +553,10 @@ func threadGroup(pid int) int {
 	return pid
 }
 
-// threadIDs lists the tids in a thread group, nil when the group has no task directory
 func threadIDs(tgid int) ([]int, error) {
 	entries, err := os.ReadDir(fmt.Sprintf("/proc/%d/task", tgid))
 	if errors.Is(err, os.ErrNotExist) {
-		// a vanished or single thread group keeps the initial pid as the only task
+		// vanished group, keep the initial pid
 		return nil, nil
 	}
 
@@ -625,7 +618,6 @@ func reportCall(opts options, tid int, c *call, result int64, failed bool, count
 	return err
 }
 
-// jsonCall is the per call model written as one JSON line
 type jsonCall struct {
 	PID      int       `json:"pid"`
 	Syscall  string    `json:"syscall"`
@@ -636,7 +628,6 @@ type jsonCall struct {
 	HexDump  string    `json:"hexdump,omitempty"`
 }
 
-// jsonArg is one argument entry
 type jsonArg struct {
 	Name  string `json:"name"`
 	Value string `json:"value"`
@@ -657,7 +648,7 @@ func jsonCallFor(pid int, c *call, result int64, failed, raw bool) jsonCall {
 	}
 
 	out := jsonCall{PID: pid, Syscall: name, Args: args, FDTarget: c.resultFD, HexDump: c.dump}
-	// an unfinished call has no result and no error
+	// unfinished, no result and no error
 	if !c.unfinished {
 		out.Result = &result
 		if failed && result < 0 && result >= -4095 {
@@ -671,7 +662,7 @@ func jsonCallFor(pid int, c *call, result int64, failed, raw bool) jsonCall {
 	return out
 }
 
-// palette returns the escape codes for terminal output, or the zero value for plain text
+// escape codes, zero value means plain
 func (o options) palette() palette {
 	if !o.colour {
 		return palette{}
@@ -685,7 +676,7 @@ func (o options) palette() palette {
 	}
 }
 
-// parseFilter splits an -e value into the names to show, nil when every call passes
+// nil set = show everything
 func parseFilter(filter string) map[string]bool {
 	if filter == "" {
 		return nil
@@ -698,7 +689,6 @@ func parseFilter(filter string) map[string]bool {
 	return set
 }
 
-// matchFilter reports whether a call name passes the parsed set
 func matchFilter(set map[string]bool, name string) bool {
 	return set == nil || set[name]
 }
@@ -707,7 +697,6 @@ func matchFilter(set map[string]bool, name string) bool {
 // TODO: check if this can be done w/o unsafe
 const wordSize = unsafe.Sizeof(uintptr(0))
 
-// wordValue decodes a pointer sized word with the host byte order
 func wordValue(word []byte) uint64 {
 	if len(word) == 4 {
 		return uint64(binary.NativeEndian.Uint32(word))
@@ -715,20 +704,19 @@ func wordValue(word []byte) uint64 {
 	return binary.NativeEndian.Uint64(word)
 }
 
-// processVMReadv is 0 when the table lacks the call, which leaves only the ptrace path
+// 0 when the arch lacks the call, ptrace fallback
 var processVMReadv = syscallNumberOf("process_vm_readv")
 
-// iovec keeps both fields as plain words so a tracee address never becomes a Go pointer
+// plain words, never a Go pointer into tracee memory
 type iovec struct{ base, len uintptr }
 
-// peekWords reads up to max bytes from a tracee and stops at the first unreadable byte
-// When stopAtNUL is set it also stops after the first zero byte
+// reads up to max bytes, stops at the first unreadable one, and stopAtNUL also stops after a NUL
 func peekWords(pid int, addr uintptr, max int64, stopAtNUL bool) []byte {
 	if max <= 0 {
 		return nil
 	}
 
-	// one process_vm_readv replaces a ptrace call per word, a partial read stops at the first unmapped page
+	// one process_vm_readv instead of a ptrace call per word
 	if processVMReadv != 0 {
 		data := make([]byte, max)
 		local := iovec{uintptr(unsafe.Pointer(&data[0])), uintptr(max)}
@@ -784,10 +772,9 @@ func readString(pid int, addr uint64) string {
 	return string(data)
 }
 
-// previewSize caps the bytes shown for a read or write buffer
 const previewSize = 16
 
-// previewCount returns the buffer spec, the bytes to preview, and whether the count outgrew the cap
+// buffer spec, preview length, truncated?
 func previewCount(c *call, result, limit int64) (bufferSpec, int64, bool) {
 	name := syscallName(c.number)
 	spec, ok := bufferArgs[name]
@@ -814,7 +801,6 @@ func previewCount(c *call, result, limit int64) (bufferSpec, int64, bool) {
 	return spec, count, false
 }
 
-// decodeBuffer renders a short preview of the buffer a call moved
 func decodeBuffer(pid int, c *call, result int64, dump bool) (string, string) {
 	limit := int64(previewSize)
 	if dump {
@@ -890,14 +876,14 @@ func readStrings(pid int, addr uint64) []string {
 		}
 		list = append(list, readString(pid, ptr))
 	}
-	// a full list is only marked when the next word is not the NULL terminator
+	// "..." only when the word past the cap isn't NULL
 	if word := peekWords(pid, uintptr(addr)+64*wordSize, int64(wordSize), false); len(word) == int(wordSize) && wordValue(word) == 0 {
 		return list
 	}
 	return append(list, "...")
 }
 
-// decode tables are keyed by name, syscallName resolves the number for the current arch
+// keyed by name, syscallName resolves per arch
 var argvArgs = map[string]int{"execve": 1, "execveat": 2}
 
 var pathArgs = map[string][]int{
@@ -909,10 +895,8 @@ var pathArgs = map[string][]int{
 	"statx": {1}, "openat2": {1},
 }
 
-// bufferSpec names the buffer and length arguments of a call that moves data
 type bufferSpec struct{ buf, count int }
 
-// bufferArgs names the buffer and length arguments of calls that move data
 var bufferArgs = map[string]bufferSpec{
 	"read":      {1, 2},
 	"pread64":   {1, 2},
@@ -939,13 +923,11 @@ var auditArchs = map[string]uint32{
 	"s390x":    0x80000016,
 }
 
-// archMatches reads the tracee architecture from a syscall info buffer and reports whether this tracer can decode it
 func archMatches(info []byte) (uint32, bool) {
 	arch := binary.NativeEndian.Uint32(info[4:8])
 	return arch, arch == auditArchs[runtime.GOARCH]
 }
 
-// syscallNumberOf resolves a call name in the generated table, 0 when this architecture has no such call
 func syscallNumberOf(name string) uint64 {
 	for number, n := range syscallNames {
 		if n == name {
@@ -994,7 +976,6 @@ func colourDump(p palette, dump string) string {
 	return strings.Join(lines, "\n")
 }
 
-// argStyle cycles through three styles so next argument values differ
 func (p palette) argStyle(i int) string {
 	return p.args[i%len(p.args)]
 }
@@ -1048,9 +1029,8 @@ func formatCallWith(p palette, pid int, c *call, result int64, failed, showPID, 
 	return line
 }
 
-// argValues renders the six arguments once for both text and JSON output
+// args rendered once for text and JSON
 func argValues(name string, c *call, raw bool) []string {
-	// known calls skip the unused trailing registers
 	n := len(c.args)
 	if names, ok := argNames[c.number]; ok {
 		for n > 0 && names[n-1] == "" {
@@ -1061,7 +1041,7 @@ func argValues(name string, c *call, raw bool) []string {
 	args := make([]string, n)
 	for i, arg := range c.args[:n] {
 		if c.synthetic {
-			// the launch stop has no captured registers, so only known slots get a value
+			// launch stop captured nothing, ? for the rest
 			args[i] = "?"
 			continue
 		}
@@ -1113,7 +1093,7 @@ func percentOf(part, total time.Duration) string {
 	return fmt.Sprintf("%.1f", float64(part)/float64(total)*100)
 }
 
-// usecsPerCall rounds the average call duration to whole microseconds
+// avg duration in whole µs
 func usecsPerCall(d time.Duration, count int) string {
 	if count <= 0 {
 		return "0"

@@ -10,7 +10,7 @@ x9 started as a reimplementation of [grace](https://github.com/liamg/grace). I w
 
 Get it from the GitHub release, via `go install github.com/guitmz/x9@latest` or build it yourself. 
 
-For `amd64` for example, run `go run ./gen -arch amd64` to fetch updated tables from from [syscall.sh](https://syscall.sh) and then `go build .` from the project folder.
+For `amd64` for example, run `go run ./gen -arch amd64` to fetch updated tables from [syscall.sh](https://syscall.sh) and then `go build .` from the project folder.
 
 Before a cross build, run `go run ./gen -all -fetch` to download the missing tables for every supported architecture. Then `go generate ./...` runs the full flow.
 
