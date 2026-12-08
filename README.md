@@ -4,6 +4,8 @@
 
 A syscall tracer written in Go for Linux on every Go architecture. 
 
+![Example x9 trace](.github/example.png)
+
 x9 started as a reimplementation of [grace](https://github.com/liamg/grace). I wanted its readable output plus some fixes and since I run [syscall.sh](https://syscall.sh) and its [API](https://api.syscall.sh), the kernel tables became the natural data source for the per architecture tables here.
 
 ## Install
@@ -44,8 +46,6 @@ usage: x9 [options] -- command [args...]
 ```
 
 The command runs quietly so its outputs stay out of the trace information and on launch the initial execve call that starts the command is reported first, with its path and argument list.
-
-![Example x9 trace](.github/example.png)
 
 ## Comparison
 
