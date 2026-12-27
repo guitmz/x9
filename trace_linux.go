@@ -123,7 +123,8 @@ func trace(args []string, opts options) (int, error) {
 		}()
 	}
 
-	tasks := map[int]*task{pid: {}}
+	tasks := make(map[int]*task)
+	rootCode := 0
 	// root exit status comes from the group leader
 	rootTID := pid
 	dead := map[int]bool{}
@@ -160,7 +161,6 @@ func trace(args []string, opts options) (int, error) {
 
 		if !status.Stopped() {
 			if status.Exited() || status.Signaled() {
-				delete(tasks, pid)
 				return exitCode(status), nil
 			}
 			return 1, fmt.Errorf("unexpected launcher wait status %v", status)
@@ -170,7 +170,7 @@ func trace(args []string, opts options) (int, error) {
 			return 1, fmt.Errorf("seize launch child: %w", err)
 		}
 		// the launcher's own calls stay hidden
-		tasks[pid].launch = true
+		tasks[pid] = &task{launch: true}
 
 		// registers hold the launcher argv, so report the typed command
 		if number := syscallNumberOf("execve"); number != 0 {
@@ -192,75 +192,12 @@ func trace(args []string, opts options) (int, error) {
 		if err := syscall.PtraceSyscall(pid, 0); err != nil {
 			return 1, err
 		}
-		tasks[pid].stopped = false
 	} else {
-		// interrupt each thread, repeat until a pass adds none (stopped threads can't spawn)
-		tgid := threadGroup(pid)
-		rootTID = tgid
-		seized := map[int]bool{}
-		for {
-			var added []int
-			tids, err := threadIDs(tgid)
-			if err != nil {
-				return 1, fmt.Errorf("list threads of %d: %w", tgid, err)
-			}
-
-			for _, tid := range tids {
-				if seized[tid] {
-					continue
-				}
-
-				if err := ptraceCommand(ptraceSeize, uintptr(tid), uintptr(flags)); err != nil {
-					if errors.Is(err, syscall.ESRCH) {
-						// thread exited before we reached it
-						continue
-					}
-					return 1, fmt.Errorf("attach to thread %d: %w", tid, err)
-				}
-
-				if err := ptraceCommand(ptraceInterrupt, uintptr(tid), 0); err != nil {
-					if errors.Is(err, syscall.ESRCH) {
-						continue
-					}
-					return 1, fmt.Errorf("interrupt thread %d: %w", tid, err)
-				}
-
-				seized[tid] = true
-				added = append(added, tid)
-			}
-
-			for _, tid := range added {
-				var st syscall.WaitStatus
-				var err error
-				for {
-					_, err = syscall.Wait4(tid, &st, 0, nil)
-					if err != syscall.EINTR {
-						break
-					}
-				}
-
-				if err != nil || !st.Stopped() {
-					// thread left before its stop was reaped
-					continue
-				}
-
-				tasks[tid] = &task{stopped: true}
-			}
-
-			if len(added) == 0 {
-				break
-			}
-		}
-
-		if len(seized) == 0 {
-			return 1, fmt.Errorf("attach to %d: no such process", pid)
-		}
-
-		for tid, t := range tasks {
-			if err := syscall.PtraceSyscall(tid, 0); err != nil && !errors.Is(err, syscall.ESRCH) {
-				return 1, fmt.Errorf("resume thread %d: %w", tid, err)
-			}
-			t.stopped = false
+		rootTID = threadGroup(pid)
+		var err error
+		rootCode, err = attachThreads(rootTID, flags, tasks, syscall.Wait4)
+		if err != nil {
+			return 1, err
 		}
 	}
 
@@ -272,7 +209,6 @@ func trace(args []string, opts options) (int, error) {
 	defer signal.Stop(interrupted)
 	defer signal.Stop(children)
 
-	rootCode := 0
 loop:
 	for len(tasks) > 0 {
 		tid, err := syscall.Wait4(-1, &status, syscall.WALL|syscall.WNOHANG, nil)
@@ -285,9 +221,8 @@ loop:
 				}
 				// stop running threads so deferred detach works
 				for tid, t := range tasks {
-					if !t.stopped && ptraceCommand(ptraceInterrupt, uintptr(tid), 0) == nil {
-						_, err := syscall.Wait4(tid, &status, syscall.WALL, nil)
-						t.stopped = err == nil && status.Stopped()
+					if !t.stopped {
+						t.stopped = stopThread(tid) == nil
 					}
 				}
 				break loop
@@ -540,6 +475,133 @@ loop:
 	return rootCode, nil
 }
 
+type waitFunc func(int, *syscall.WaitStatus, int, *syscall.Rusage) (int, error)
+
+func attachThreads(tgid, flags int, tasks map[int]*task, wait waitFunc) (code int, err error) {
+	seized := map[int]bool{}
+	defer func() {
+		if err == nil {
+			return
+		}
+		for tid := range seized {
+			t := tasks[tid]
+			if t == nil || !t.stopped {
+				if stopErr := stopThread(tid); stopErr != nil {
+					if !errors.Is(stopErr, syscall.ESRCH) {
+						err = errors.Join(err, fmt.Errorf("stop thread %d for detach: %w", tid, stopErr))
+					}
+					continue
+				}
+			}
+			if detachErr := syscall.PtraceDetach(tid); detachErr != nil && !errors.Is(detachErr, syscall.ESRCH) {
+				err = errors.Join(err, fmt.Errorf("detach thread %d: %w", tid, detachErr))
+			}
+			delete(tasks, tid)
+		}
+	}()
+
+	// repeat until all threads are stopped and none can spawn
+	for {
+		var added []int
+		tids, err := threadIDs(tgid)
+		if err != nil {
+			return 1, fmt.Errorf("list threads of %d: %w", tgid, err)
+		}
+
+		var attachErr error
+		for _, tid := range tids {
+			if seized[tid] {
+				continue
+			}
+
+			if err := ptraceCommand(ptraceSeize, uintptr(tid), uintptr(flags)); err != nil {
+				if errors.Is(err, syscall.ESRCH) {
+					// thread exited before we reached it
+					continue
+				}
+				attachErr = fmt.Errorf("attach to thread %d: %w", tid, err)
+				break
+			}
+
+			seized[tid] = true
+			if err := ptraceCommand(ptraceInterrupt, uintptr(tid), 0); err != nil {
+				if errors.Is(err, syscall.ESRCH) {
+					delete(seized, tid)
+					continue
+				}
+				attachErr = fmt.Errorf("interrupt thread %d: %w", tid, err)
+				break
+			}
+
+			added = append(added, tid)
+		}
+
+		waitErr := waitAttached(added, tasks, tgid, &code, wait)
+		if err := errors.Join(attachErr, waitErr); err != nil {
+			return 1, err
+		}
+		if len(added) == 0 {
+			break
+		}
+	}
+
+	if len(seized) == 0 {
+		return 1, fmt.Errorf("attach to %d: no such process", tgid)
+	}
+
+	for tid, t := range tasks {
+		if err := syscall.PtraceSyscall(tid, 0); err != nil && !errors.Is(err, syscall.ESRCH) {
+			return 1, fmt.Errorf("resume thread %d: %w", tid, err)
+		}
+		t.stopped = false
+	}
+	return code, nil
+}
+
+func stopThread(tid int) error {
+	if err := ptraceCommand(ptraceInterrupt, uintptr(tid), 0); err != nil {
+		return err
+	}
+	var st syscall.WaitStatus
+	for {
+		_, err := syscall.Wait4(tid, &st, syscall.WALL, nil)
+		if err == syscall.EINTR {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !st.Stopped() {
+			return syscall.ESRCH
+		}
+		return nil
+	}
+}
+
+func waitAttached(tids []int, tasks map[int]*task, leader int, code *int, wait4 waitFunc) error {
+	var waitErr error
+	for _, tid := range tids {
+		var st syscall.WaitStatus
+		_, err := wait4(tid, &st, syscall.WALL, nil)
+		for err == syscall.EINTR {
+			_, err = wait4(tid, &st, syscall.WALL, nil)
+		}
+		switch {
+		case err != nil:
+			waitErr = errors.Join(waitErr, fmt.Errorf("wait for thread %d during attach: %w", tid, err))
+		case st.Stopped():
+			tasks[tid] = &task{stopped: true}
+		case st.Exited() || st.Signaled():
+			if tid == leader {
+				*code = exitCode(st)
+			}
+		default:
+			waitErr = errors.Join(waitErr, fmt.Errorf("unexpected attach status for thread %d: %v", tid, st))
+		}
+	}
+	return waitErr
+}
+
 func statusValue(pid int, key string) (int, bool) {
 	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
 	if err != nil {
@@ -756,7 +818,8 @@ func wordValue(word []byte) uint64 {
 	return binary.NativeEndian.Uint64(word)
 }
 
-// 0 when the arch lacks the call, ptrace fallback
+const unknownSyscall = ^uint64(0)
+
 var processVMReadv = syscallNumberOf("process_vm_readv")
 
 // plain words, never a Go pointer into tracee memory
@@ -769,7 +832,7 @@ func peekWords(pid int, addr uintptr, max int64, stopAtNUL bool) []byte {
 	}
 
 	// one process_vm_readv instead of a ptrace call per word
-	if processVMReadv != 0 {
+	if processVMReadv != unknownSyscall {
 		data := make([]byte, max)
 		local := iovec{uintptr(unsafe.Pointer(&data[0])), uintptr(max)}
 		remote := iovec{addr, uintptr(max)}
@@ -978,9 +1041,18 @@ func readStrings(pid int, addr uint64, limit int) []string {
 			}
 			return append(list, "...")
 		}
+		return wordValue(word), true
+	}, func(ptr uint64) string { return readString(pid, ptr) })
+}
 
-		ptr := wordValue(word)
-		if ptr == 0 {
+func readArgv(pointer func(int) (uint64, bool), value func(uint64) string) []string {
+	list := make([]string, 0, 8)
+	for i := 0; ; i++ {
+		ptr, ok := pointer(i)
+		if !ok && i == 0 {
+			return nil
+		}
+		if ok && ptr == 0 {
 			return list
 		}
 		list = append(list, readString(pid, ptr, limit))
@@ -989,7 +1061,6 @@ func readStrings(pid int, addr uint64, limit int) []string {
 	if word := peekWords(pid, uintptr(addr)+64*wordSize, int64(wordSize), false); len(word) == int(wordSize) && wordValue(word) == 0 {
 		return list
 	}
-	return append(list, "...")
 }
 
 // keyed by name, syscallName resolves per arch
@@ -1043,7 +1114,7 @@ func syscallNumberOf(name string) uint64 {
 			return number
 		}
 	}
-	return 0
+	return unknownSyscall
 }
 
 func syscallName(number uint64) string {

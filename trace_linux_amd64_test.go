@@ -379,7 +379,7 @@ func TestTraceAttach(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start tracee: %v", err)
 	}
-	defer cmd.Wait()
+	defer func() { _ = cmd.Wait() }()
 
 	var output bytes.Buffer
 	code, err := trace(nil, options{pid: cmd.Process.Pid, output: &output})
@@ -458,7 +458,7 @@ func TestTraceAttachThreads(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start tracee: %v", err)
 	}
-	defer cmd.Wait()
+	defer func() { _ = cmd.Wait() }()
 
 	pid := cmd.Process.Pid
 	deadline := time.Now().Add(2 * time.Second)

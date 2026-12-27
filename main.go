@@ -112,10 +112,7 @@ func main() {
 		os.Exit(2)
 	}
 
-	opts.output = os.Stderr
-	if opts.json {
-		opts.output = os.Stdout
-	}
+	opts.output = defaultOutput(opts.json)
 	if output != "" {
 		file, err := os.Create(output)
 		if err != nil {
@@ -139,6 +136,13 @@ func main() {
 		}
 	}
 	os.Exit(code)
+}
+
+func defaultOutput(asJSON bool) *os.File {
+	if asJSON {
+		return os.Stdout
+	}
+	return os.Stderr
 }
 
 func colourEnabled(w io.Writer) bool {
