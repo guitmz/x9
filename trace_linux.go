@@ -12,12 +12,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"os"
 	"os/exec"
 	"os/signal"
 	"runtime"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -148,16 +149,9 @@ func trace(args []string, opts options) (int, error) {
 	var status syscall.WaitStatus
 	if cmd != nil {
 		// reap the SIGSTOP, seize, continue into exec
-		for {
-			_, err := syscall.Wait4(pid, &status, syscall.WUNTRACED, nil)
-			if err == syscall.EINTR {
-				continue
-			}
-
-			if err != nil {
-				return 1, err
-			}
-			break
+		status, err = waitThread(syscall.Wait4, pid, syscall.WUNTRACED)
+		if err != nil {
+			return 1, err
 		}
 
 		if !status.Stopped() {
@@ -195,7 +189,6 @@ func trace(args []string, opts options) (int, error) {
 		}
 	} else {
 		rootTID = threadGroup(pid)
-		var err error
 		rootCode, err = attachThreads(rootTID, flags, tasks, syscall.Wait4)
 		if err != nil {
 			return 1, err
@@ -443,12 +436,6 @@ loop:
 		t.stopped = false
 	}
 	if opts.summary {
-		names := make([]string, 0, len(counts))
-		for name := range counts {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-
 		var sum totals
 		for _, c := range counts {
 			sum.count += c.count
@@ -456,28 +443,25 @@ loop:
 			sum.duration += c.duration
 		}
 
-		header := [6]string{"syscall", "calls", "errors", "time", "time %", "usecs/call"}
-		widths := [6]int{}
-		for j, s := range header {
-			widths[j] = len(s)
+		rows := [][6]string{{"syscall", "calls", "errors", "time", "time %", "usecs/call"}}
+		addRow := func(name string, c totals) {
+			rows = append(rows, [6]string{
+				name, strconv.Itoa(c.count), strconv.Itoa(c.failed), c.duration.String(),
+				percentOf(c.duration, sum.duration), usecsPerCall(c.duration, c.count),
+			})
 		}
-
-		rows := make([][6]string, 0, len(names)+1)
-		for _, name := range names {
-			c := counts[name]
-			rows = append(rows, [6]string{name, strconv.Itoa(c.count), strconv.Itoa(c.failed), c.duration.String(), percentOf(c.duration, sum.duration), usecsPerCall(c.duration, c.count)})
+		for _, name := range slices.Sorted(maps.Keys(counts)) {
+			addRow(name, counts[name])
 		}
+		addRow("total", sum)
 
-		rows = append(rows, [6]string{"total", strconv.Itoa(sum.count), strconv.Itoa(sum.failed), sum.duration.String(), percentOf(sum.duration, sum.duration), usecsPerCall(sum.duration, sum.count)})
+		var widths [6]int
 		for _, row := range rows {
 			for j, s := range row {
 				widths[j] = max(widths[j], len(s))
 			}
 		}
 
-		if _, err := fmt.Fprintf(opts.output, "%-*s  %*s  %*s  %*s  %*s  %*s\n", widths[0], header[0], widths[1], header[1], widths[2], header[2], widths[3], header[3], widths[4], header[4], widths[5], header[5]); err != nil {
-			return 1, err
-		}
 		for _, row := range rows {
 			if _, err := fmt.Fprintf(opts.output, "%-*s  %*s  %*s  %*s  %*s  %*s\n", widths[0], row[0], widths[1], row[1], widths[2], row[2], widths[3], row[3], widths[4], row[4], widths[5], row[5]); err != nil {
 				return 1, err
@@ -488,6 +472,15 @@ loop:
 }
 
 type waitFunc func(int, *syscall.WaitStatus, int, *syscall.Rusage) (int, error)
+
+func waitThread(wait waitFunc, tid, flags int) (syscall.WaitStatus, error) {
+	var st syscall.WaitStatus
+	for {
+		if _, err := wait(tid, &st, flags, nil); err != syscall.EINTR {
+			return st, err
+		}
+	}
+}
 
 func attachThreads(tgid, flags int, tasks map[int]*task, wait waitFunc) (code int, err error) {
 	seized := map[int]bool{}
@@ -574,30 +567,17 @@ func stopThread(tid int) error {
 	if err := ptraceCommand(ptraceInterrupt, uintptr(tid), 0); err != nil {
 		return err
 	}
-	var st syscall.WaitStatus
-	for {
-		_, err := syscall.Wait4(tid, &st, syscall.WALL, nil)
-		if err == syscall.EINTR {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		if !st.Stopped() {
-			return syscall.ESRCH
-		}
-		return nil
+	st, err := waitThread(syscall.Wait4, tid, syscall.WALL)
+	if err == nil && !st.Stopped() {
+		return syscall.ESRCH
 	}
+	return err
 }
 
-func waitAttached(tids []int, tasks map[int]*task, leader int, code *int, wait4 waitFunc) error {
+func waitAttached(tids []int, tasks map[int]*task, leader int, code *int, wait waitFunc) error {
 	var waitErr error
 	for _, tid := range tids {
-		var st syscall.WaitStatus
-		_, err := wait4(tid, &st, syscall.WALL, nil)
-		for err == syscall.EINTR {
-			_, err = wait4(tid, &st, syscall.WALL, nil)
-		}
+		st, err := waitThread(wait, tid, syscall.WALL)
 		switch {
 		case err != nil:
 			waitErr = errors.Join(waitErr, fmt.Errorf("wait for thread %d during attach: %w", tid, err))
@@ -703,13 +683,7 @@ func reportCall(opts options, tid int, c *call, result int64, failed bool, count
 			ns := c.elapsed.Nanoseconds()
 			record.DurationNS = &ns
 		}
-		data, err := json.Marshal(record)
-		if err != nil {
-			return fmt.Errorf("encode call: %w", err)
-		}
-
-		_, err = fmt.Fprintln(opts.output, string(data))
-		return err
+		return json.NewEncoder(opts.output).Encode(record)
 	}
 
 	p := opts.palette()
@@ -837,9 +811,7 @@ func matchFilter(set map[string]bool, name string) bool {
 	return set == nil || set[name]
 }
 
-// wordSize is the pointer size used to read argument vectors
-// TODO: check if this can be done w/o unsafe
-const wordSize = unsafe.Sizeof(uintptr(0))
+const wordSize = strconv.IntSize / 8
 
 func wordValue(word []byte) uint64 {
 	if len(word) == 4 {
@@ -940,9 +912,6 @@ func previewCount(c *call, result, limit int64) (bufferSpec, int64, bool) {
 	count := int64(c.args[spec.count])
 	switch name {
 	case "read", "pread64", "getrandom":
-		if result <= 0 {
-			return spec, 0, false
-		}
 		count = result
 	}
 
@@ -950,10 +919,7 @@ func previewCount(c *call, result, limit int64) (bufferSpec, int64, bool) {
 		return spec, 0, false
 	}
 
-	if count > limit {
-		return spec, limit, true
-	}
-	return spec, count, false
+	return spec, min(count, limit), count > limit
 }
 
 func decodeBuffer(pid int, c *call, result int64, dump bool, previewBytes int) (string, string) {
@@ -971,16 +937,17 @@ func decodeBuffer(pid int, c *call, result int64, dump bool, previewBytes int) (
 	}
 
 	data := peekWords(pid, uintptr(c.args[spec.buf]), count, false)
+	truncated = truncated || int64(len(data)) < count
 	if dump && len(data) > previewSize {
 		output := strings.TrimSuffix(hex.Dump(data), "\n")
-		if truncated || int64(len(data)) < count {
+		if truncated {
 			output += "\n..."
 		}
 		return fmt.Sprintf("%#x", c.args[spec.buf]), output
 	}
 
 	preview := fmt.Sprintf("%q", data)
-	if truncated || int64(len(data)) < count {
+	if truncated {
 		preview += "..."
 	}
 	return preview, ""
@@ -999,7 +966,7 @@ func readSocketCall(pid int, c *call, limit int) string {
 
 	// socketcall passes fd, sockaddr and addrlen as three native unsigned longs.
 	data := peekWords(pid, uintptr(c.args[1]), int64(3*wordSize), false)
-	if len(data) != int(3*wordSize) {
+	if len(data) != 3*wordSize {
 		return ""
 	}
 	fd := wordValue(data[:wordSize])
@@ -1100,7 +1067,7 @@ func readStrings(pid int, addr uint64, limit int) []string {
 
 	return readArgv(func(i int) (uint64, bool) {
 		word := peekWords(pid, uintptr(addr)+uintptr(i)*wordSize, int64(wordSize), false)
-		if len(word) != int(wordSize) {
+		if len(word) != wordSize {
 			return 0, false
 		}
 		return wordValue(word), true

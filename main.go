@@ -114,24 +114,25 @@ func main() {
 		os.Exit(2)
 	}
 
-	opts.output = defaultOutput(opts.json)
+	file := defaultOutput(opts.json)
 	if output != "" {
-		file, err := os.Create(output)
+		var err error
+		file, err = os.Create(output)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
-		opts.output = file
 	}
+	opts.output = file
 
-	opts.colour = !noColour && !opts.json && colourEnabled(opts.output)
+	opts.colour = !noColour && !opts.json && colourEnabled(file)
 	code, err := trace(args, opts)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		code = 1
 	}
 
-	if file, ok := opts.output.(*os.File); ok && output != "" {
+	if output != "" {
 		if err := file.Close(); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			code = 1
@@ -147,12 +148,7 @@ func defaultOutput(asJSON bool) *os.File {
 	return os.Stderr
 }
 
-func colourEnabled(w io.Writer) bool {
-	file, ok := w.(*os.File)
-	if !ok {
-		return false
-	}
-
+func colourEnabled(file *os.File) bool {
 	info, err := file.Stat()
 	return err == nil && info.Mode()&os.ModeCharDevice != 0
 }

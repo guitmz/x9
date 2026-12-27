@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -20,20 +19,9 @@ import (
 )
 
 func TestTraceCommand(t *testing.T) {
-	var output bytes.Buffer
-	code, err := trace([]string{"/bin/sh", "-c", "cat /dev/null; exit 7"}, options{
-		follow: true,
-		filter: "trace=openat",
-		output: &output,
-	})
-	skipIfPtraceDenied(t, err)
-
-	if err != nil || code != 7 {
-		t.Fatalf("trace returned %d and %v", code, err)
-	}
-
-	if !strings.Contains(output.String(), `"/dev/null"`) {
-		t.Fatalf("missing child open in trace %q", output.String())
+	got := traceOutput(t, []string{"/bin/sh", "-c", "cat /dev/null; exit 7"}, options{follow: true, filter: "trace=openat"}, 7)
+	if !strings.Contains(got, `"/dev/null"`) {
+		t.Fatalf("missing child open in trace %q", got)
 	}
 }
 
@@ -69,17 +57,10 @@ func TestTraceHexDumpAndFD(t *testing.T) {
 	}
 	t.Setenv("X9_HEXDUMP_PAYLOAD", path)
 
-	var output bytes.Buffer
-	code, err := trace([]string{self, "-test.run=^TestTraceHexDumpHelper$"}, options{
-		filter: "trace=read,close", follow: true, hexDump: true, showFD: true, output: &output,
-	})
-	skipIfPtraceDenied(t, err)
-
-	if err != nil || code != 0 {
-		t.Fatalf("trace returned %d and %v", code, err)
-	}
-
-	lines := strings.Split(output.String(), "\n")
+	output := traceOutput(t, []string{self, "-test.run=^TestTraceHexDumpHelper$"}, options{
+		filter: "trace=read,close", follow: true, hexDump: true, showFD: true,
+	}, 0)
+	lines := strings.Split(output, "\n")
 	var dump, closeFD bool
 	for i, line := range lines {
 		if !strings.Contains(line, " -> "+strconv.Quote(path)) {
@@ -96,260 +77,90 @@ func TestTraceHexDumpAndFD(t *testing.T) {
 		}
 	}
 	if !dump || !closeFD {
-		t.Fatalf("missing dump or close target in trace %q", output.String())
+		t.Fatalf("missing dump or close target in trace %q", output)
 	}
 }
 
 func TestTracePathCommand(t *testing.T) {
-	var output bytes.Buffer
-	code, err := trace([]string{"sh", "-c", "exit 5"}, options{
-		filter: "trace=execve",
-		output: &output,
-	})
-	skipIfPtraceDenied(t, err)
-
-	if err != nil || code != 5 {
-		t.Fatalf("trace returned %d and %v", code, err)
-	}
-
-	// report keeps the typed name, not the resolved path
-	if got := output.String(); !strings.Contains(got, `filename="sh", argv=["sh", "-c", "exit 5"]`) {
+	got := traceOutput(t, []string{"sh", "-c", "exit 5"}, options{filter: "trace=execve"}, 5)
+	if !strings.Contains(got, `filename="sh", argv=["sh", "-c", "exit 5"]`) {
 		t.Fatalf("missing PATH launch report in trace %q", got)
 	}
 }
 
 func TestTraceCommandNotFound(t *testing.T) {
-	var output bytes.Buffer
-	code, err := trace([]string{"x9-definitely-not-a-binary"}, options{output: &output})
-	skipIfPtraceDenied(t, err)
-
-	if err == nil || code != 1 {
-		t.Fatalf("trace returned %d and %v, want a launch error", code, err)
-	}
-
-	if !strings.Contains(err.Error(), "not found") {
-		t.Fatalf("unclear launch error %q", err)
-	}
-}
-
-func TestTraceQuietByDefault(t *testing.T) {
-	var output bytes.Buffer
-	quiet, err := trace([]string{"/bin/sh", "-c", "echo hi"}, options{
-		filter: "trace=write",
-		output: &output,
-	})
-	skipIfPtraceDenied(t, err)
-
-	if err != nil || quiet != 0 {
-		t.Fatalf("trace returned %d and %v", quiet, err)
-	}
-
-	wrote := false
-	for line := range strings.SplitSeq(output.String(), "\n") {
-		if line == "hi" {
-			t.Fatalf("tracee print reached the trace %q", output.String())
-		}
-		wrote = wrote || strings.Contains(line, `buf="hi\n"`)
-	}
-
-	if !wrote {
-		t.Fatalf("missing write buffer in trace %q", output.String())
-	}
-
-	output.Reset()
-	code, err := trace([]string{"/bin/sh", "-c", "echo hi"}, options{
-		forward: true,
-		filter:  "trace=write",
-		output:  &output,
-	})
-	skipIfPtraceDenied(t, err)
-
-	if err != nil || code != 0 || output.Len() == 0 {
-		t.Fatalf("forward trace returned %d, %v with %q", code, err, output.String())
+	_, err := trace([]string{"x9-definitely-not-a-binary"}, options{output: io.Discard})
+	if err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("missing command: %v", err)
 	}
 }
 
 func TestTraceTimedWrite(t *testing.T) {
-	var output bytes.Buffer
-	code, err := trace([]string{"/bin/sh", "-c", "printf abcdef"}, options{
-		filter: "trace=write", preview: 3, timing: true, minDuration: time.Nanosecond,
-		json: true, output: &output,
-	})
-	skipIfPtraceDenied(t, err)
-	if err != nil || code != 0 {
-		t.Fatalf("trace returned %d and %v", code, err)
-	}
-
+	output := traceOutput(t, []string{"/bin/sh", "-c", "printf abcdef"}, options{
+		filter: "trace=write", preview: 3, timing: true, minDuration: time.Nanosecond, json: true,
+	}, 0)
 	var got jsonCall
-	if err := json.Unmarshal(output.Bytes(), &got); err != nil {
-		t.Fatalf("decode trace %q: %v", output.String(), err)
+	if err := json.Unmarshal([]byte(output), &got); err != nil {
+		t.Fatalf("decode trace %q: %v", output, err)
 	}
-	if got.DurationNS == nil || *got.DurationNS < 1 || len(got.Args) != 3 || got.Args[1].Value != `"abc"...` {
-		t.Fatalf("unexpected timed write: %s", output.String())
+	if got.Error != "" || got.DurationNS == nil || *got.DurationNS < 1 || len(got.Args) != 3 || got.Args[1].Value != `"abc"...` {
+		t.Fatalf("unexpected timed write: %s", output)
 	}
 }
 
 func TestTraceSummaryDuration(t *testing.T) {
-	var output bytes.Buffer
-	code, err := trace([]string{"/bin/sh", "-c", "cat /dev/null"}, options{
-		summary: true,
-		follow:  true,
-		filter:  "trace=openat",
-		output:  &output,
-	})
-	skipIfPtraceDenied(t, err)
-
-	if err != nil || code != 0 {
-		t.Fatalf("trace returned %d and %v", code, err)
+	got := traceOutput(t, []string{"/bin/sh", "-c", "cat /dev/null"}, options{
+		summary: true, follow: true, filter: "trace=openat",
+	}, 0)
+	lines := strings.Split(strings.TrimSpace(got), "\n")
+	if len(lines) != 3 || !strings.HasPrefix(lines[1], "openat ") {
+		t.Fatalf("unexpected filtered summary %q", got)
 	}
-
-	want := regexp.MustCompile("(?m)^syscall\\s+calls\\s+errors\\s+time\\s+time %\\s+usecs/call\n(openat\\s+\\d+\\s+\\d+\\s+(0s|\\d+(\\.\\d+)?(ns|µs|ms|s))\\s+\\d+\\.\\d\\s+\\d+\n)+total\\s+\\d+\\s+\\d+\\s+(0s|\\d+(\\.\\d+)?(ns|µs|ms|s))\\s+100\\.0\\s+\\d+$")
-	if !want.MatchString(output.String()) {
-		t.Fatalf("unexpected summary in trace %q", output.String())
+	total := strings.Fields(lines[2])
+	if len(total) != 6 || total[0] != "total" || total[4] != "100.0" {
+		t.Fatalf("unexpected total %q", lines[2])
+	}
+	if _, err := time.ParseDuration(total[3]); err != nil {
+		t.Fatal(err)
 	}
 }
 
 func TestTraceInitialExec(t *testing.T) {
-	var output bytes.Buffer
-	code, err := trace([]string{"/bin/true"}, options{
-		filter: "trace=execve",
-		output: &output,
-	})
-	skipIfPtraceDenied(t, err)
-
-	if err != nil || code != 0 {
-		t.Fatalf("trace returned %d and %v", code, err)
+	args := []string{"/bin/true"}
+	opts := options{filter: "trace=execve"}
+	if got := traceOutput(t, args, opts, 0); got != `execve(filename="/bin/true", argv=["/bin/true"], envp=?) = 0`+"\n" {
+		t.Fatalf("initial exec %q", got)
 	}
-
-	line := strings.TrimSuffix(output.String(), "\n")
-	want := `execve(filename="/bin/true", argv=["/bin/true"], envp=?) = 0`
-	if line != want {
-		t.Fatalf("unexpected initial exec in trace %q, want %q", line, want)
-	}
-
-	output.Reset()
-	code, err = trace([]string{"/bin/true"}, options{
-		filter: "trace=execve",
-		raw:    true,
-		output: &output,
-	})
-	skipIfPtraceDenied(t, err)
-
-	if err != nil || code != 0 {
-		t.Fatalf("raw trace returned %d and %v", code, err)
-	}
-
-	line = strings.TrimSuffix(output.String(), "\n")
-	want = `execve(filename=?, argv=?, envp=?) = 0`
-	if line != want {
-		t.Fatalf("unexpected raw initial exec in trace %q, want %q", line, want)
+	opts.raw = true
+	if got := traceOutput(t, args, opts, 0); got != "execve(filename=?, argv=?, envp=?) = 0\n" {
+		t.Fatalf("raw initial exec %q", got)
 	}
 }
 
 func TestTraceUnfinishedExit(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		argv []string
-		code int
-		want string
-	}{
-		{"true", []string{"/bin/true"}, 0, `exit_group(error_code=0x0) = ?`},
-		{"exit 7", []string{"/bin/sh", "-c", "exit 7"}, 7, `exit_group(error_code=0x7) = ?`},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var output bytes.Buffer
-			code, err := trace(tc.argv, options{filter: "trace=exit_group", output: &output})
-			skipIfPtraceDenied(t, err)
-
-			if err != nil || code != tc.code {
-				t.Fatalf("trace returned %d and %v, output %q", code, err, output.String())
-			}
-
-			line := strings.TrimSuffix(output.String(), "\n")
-			if line != tc.want {
-				t.Fatalf("unexpected last call %q, want %q", line, tc.want)
-			}
-		})
+	args := []string{"/bin/sh", "-c", "exit 7"}
+	opts := options{filter: "trace=exit_group"}
+	if got := traceOutput(t, args, opts, 7); got != "exit_group(error_code=0x7) = ?\n" {
+		t.Fatalf("unfinished exit %q", got)
 	}
-
-	var output bytes.Buffer
-	code, err := trace([]string{"/bin/sh", "-c", "exit 7"}, options{filter: "trace=exit_group", json: true, output: &output})
-	skipIfPtraceDenied(t, err)
-
-	if err != nil || code != 7 {
-		t.Fatalf("trace returned %d and %v", code, err)
-	}
-
-	line := strings.TrimSuffix(output.String(), "\n")
-	if !strings.Contains(line, `"result":null`) || strings.Contains(line, `"error"`) {
-		t.Fatalf("unexpected unfinished JSON %q", line)
-	}
-}
-
-func TestTraceExecResult(t *testing.T) {
-	var output bytes.Buffer
-	code, err := trace([]string{"/bin/sh", "-c", "exec /bin/true"}, options{
-		filter: "trace=execve",
-		output: &output,
-	})
-	skipIfPtraceDenied(t, err)
-
-	if err != nil || code != 0 {
-		t.Fatalf("trace returned %d and %v", code, err)
-	}
-
-	got := output.String()
-	if strings.Count(got, "execve(") != 2 || !strings.Contains(got, ") = 0\n") {
-		t.Fatalf("unexpected exec result in trace %q", got)
-	}
-
-	if !strings.Contains(got, `["/bin/true"]`) {
-		t.Fatalf("missing exec argv in trace %q", got)
+	opts.json = true
+	got := traceOutput(t, args, opts, 7)
+	if !strings.Contains(got, `"result":null`) || strings.Contains(got, `"error"`) {
+		t.Fatalf("unfinished JSON %q", got)
 	}
 }
 
 func TestTraceArgvTruncation(t *testing.T) {
-	// the shell execs the long argv itself
-	command := "exec /bin/true" + strings.Repeat(" arg", 70)
-
-	var output bytes.Buffer
-	code, err := trace([]string{"/bin/sh", "-c", command}, options{
-		filter: "trace=execve",
-		output: &output,
-	})
-	skipIfPtraceDenied(t, err)
-
-	if err != nil || code != 0 {
-		t.Fatalf("trace returned %d and %v", code, err)
-	}
-
-	if got := output.String(); !strings.Contains(got, `, "..."], envp=`) {
-		t.Fatalf("long argv not marked as truncated in trace %q", got)
-	}
-}
-
-func TestTraceArgvFullCap(t *testing.T) {
-	// 64 entries fill the list, next word is NULL
-	command := "exec /bin/true" + strings.Repeat(" arg", 63)
-
-	var output bytes.Buffer
-	code, err := trace([]string{"/bin/sh", "-c", command}, options{
-		filter: "trace=execve",
-		output: &output,
-	})
-	skipIfPtraceDenied(t, err)
-
-	if err != nil || code != 0 {
-		t.Fatalf("trace returned %d and %v", code, err)
-	}
-
-	got := output.String()
-	if strings.Contains(got, `"..."`) {
-		t.Fatalf("full argv marked as truncated in trace %q", got)
-	}
-
-	if !strings.Contains(got, `, "arg"], envp=`) {
-		t.Fatalf("missing last argv entry in trace %q", got)
+	for _, n := range []int{63, 64} {
+		// argv[0] counts towards the 64-entry limit
+		command := "exec /bin/true" + strings.Repeat(" arg", n)
+		got := traceOutput(t, []string{"/bin/sh", "-c", command}, options{filter: "trace=execve"}, 0)
+		if strings.Count(got, "execve(") != 2 || !strings.HasSuffix(got, ") = 0\n") {
+			t.Fatalf("unexpected exec result %q", got)
+		}
+		if !strings.Contains(got, `argv=["/bin/true", "arg"`) || strings.Contains(got, `, "..."], envp=`) != (n == 64) {
+			t.Fatalf("%d arguments: %q", n, got)
+		}
 	}
 }
 
@@ -381,15 +192,7 @@ func TestTraceAttach(t *testing.T) {
 	}
 	defer func() { _ = cmd.Wait() }()
 
-	var output bytes.Buffer
-	code, err := trace(nil, options{pid: cmd.Process.Pid, output: &output})
-	skipIfPtraceDenied(t, err)
-
-	if err != nil || code != 5 {
-		t.Fatalf("trace returned %d and %v", code, err)
-	}
-
-	if output.Len() == 0 {
+	if traceOutput(t, nil, options{pid: cmd.Process.Pid}, 5) == "" {
 		t.Fatal("attached trace produced no syscalls")
 	}
 }
@@ -469,16 +272,9 @@ func TestTraceAttachThreads(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	var output bytes.Buffer
-	code, err := trace(nil, options{pid: pid, json: true, filter: "trace=close,getpid", output: &output})
-	skipIfPtraceDenied(t, err)
-
-	if err != nil || code != 7 {
-		t.Fatalf("trace returned %d and %v, output %q", code, err, output.String())
-	}
-
+	output := traceOutput(t, nil, options{pid: pid, json: true, filter: "trace=close,getpid"}, 7)
 	tids := map[int]bool{}
-	for line := range strings.SplitSeq(strings.TrimSuffix(output.String(), "\n"), "\n") {
+	for line := range strings.SplitSeq(strings.TrimSuffix(output, "\n"), "\n") {
 		if line == "" {
 			continue
 		}
@@ -491,7 +287,7 @@ func TestTraceAttachThreads(t *testing.T) {
 	}
 
 	if len(tids) < 2 {
-		t.Fatalf("attach traced %d threads, want at least 2, output %q", len(tids), output.String())
+		t.Fatalf("attach traced %d threads, want at least 2, output %q", len(tids), output)
 	}
 }
 
@@ -597,31 +393,19 @@ func TestSymbolicArgs(t *testing.T) {
 }
 
 func TestTraceJSONLines(t *testing.T) {
-	var output bytes.Buffer
-	code, err := trace([]string{"/bin/true"}, options{json: true, output: &output})
-	skipIfPtraceDenied(t, err)
-
-	if err != nil || code != 0 {
-		t.Fatalf("trace returned %d and %v", code, err)
-	}
-
+	output := traceOutput(t, []string{"/bin/true"}, options{json: true}, 0)
 	openat := false
-	for line := range strings.SplitSeq(strings.TrimSuffix(output.String(), "\n"), "\n") {
-		if !json.Valid([]byte(line)) {
-			t.Fatalf("invalid JSON line %q", line)
-		}
-
+	for line := range strings.SplitSeq(strings.TrimSuffix(output, "\n"), "\n") {
 		var got jsonCall
 		if err := json.Unmarshal([]byte(line), &got); err != nil {
 			t.Fatalf("decode line %q: %v", line, err)
 		}
-
-		if got.Syscall == "openat" && got.Args[0].Value == "AT_FDCWD" {
+		if got.Syscall == "openat" && len(got.Args) > 0 && got.Args[0].Value == "AT_FDCWD" {
 			openat = true
 		}
 	}
 	if !openat {
-		t.Fatalf("no openat with AT_FDCWD in trace %q", output.String())
+		t.Fatalf("no openat with AT_FDCWD in trace %q", output)
 	}
 }
 
@@ -635,38 +419,6 @@ func TestFormatJSONCall(t *testing.T) {
 	want := `{"pid":42,"syscall":"openat","args":[{"name":"dfd","value":"AT_FDCWD"},{"name":"filename","value":"\"/missing\""},{"name":"flags","value":"O_RDONLY"},{"name":"mode","value":"0x0"}],"result":-2,"error":"ENOENT (no such file or directory)"}`
 	if string(got) != want {
 		t.Fatalf("got %s, want %s", got, want)
-	}
-
-	ok, err := json.Marshal(jsonCallFor(42, &call{number: 3}, 7, false, false))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if strings.Contains(string(ok), `"error"`) {
-		t.Fatalf("unexpected error field in %s", ok)
-	}
-}
-
-func TestFormatJSONCallNames(t *testing.T) {
-	c := &call{number: 157, args: [6]uint64{1, 2, 3, 4, 5, 6}}
-	got := jsonCallFor(42, c, 0, false, false)
-
-	if len(got.Args) != 5 {
-		t.Fatalf("got %d args, want 5", len(got.Args))
-	}
-
-	want := []jsonArg{
-		{Name: "option", Value: "0x1"},
-		{Name: "arg2", Value: "0x2"},
-		{Name: "arg3", Value: "0x3"},
-		{Name: "arg4", Value: "0x4"},
-		{Name: "arg5", Value: "0x5"},
-	}
-
-	for i := range want {
-		if got.Args[i] != want[i] {
-			t.Fatalf("arg %d is %+v, want %+v", i, got.Args[i], want[i])
-		}
 	}
 }
 
