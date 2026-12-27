@@ -35,6 +35,7 @@ type call struct {
 	buf        string
 	dump       string
 	start      time.Time
+	elapsed    time.Duration
 	synthetic  bool
 	unfinished bool
 }
@@ -175,7 +176,14 @@ func trace(args []string, opts options) (int, error) {
 
 		// registers hold the launcher argv, so report the typed command
 		if number := syscallNumberOf("execve"); number != 0 {
-			tasks[pid].call = &call{number: number, paths: map[int]string{0: args[0]}, argv: args, start: start, synthetic: true}
+			argv := args
+			if opts.preview > 0 && !opts.raw && !opts.summary {
+				argv = make([]string, len(args))
+				for i, arg := range args {
+					argv[i] = previewString(arg, opts.preview)
+				}
+			}
+			tasks[pid].call = &call{number: number, paths: map[int]string{0: argv[0]}, argv: argv, start: start, synthetic: true}
 		}
 
 		// seize drops injected signals, so send a real SIGCONT
@@ -314,6 +322,7 @@ loop:
 			// died mid call, report what we captured
 			if t.call != nil {
 				t.call.unfinished = true
+				t.call.elapsed = time.Since(t.call.start)
 				if err := reportCall(opts, tid, t.call, 0, false, counts, start); err != nil {
 					return 1, err
 				}
@@ -376,6 +385,7 @@ loop:
 			}
 			// exec event replaces the syscall exit
 			if t.call != nil {
+				t.call.elapsed = time.Since(t.call.start)
 				if err := reportCall(opts, tid, t.call, 0, false, counts, start); err != nil {
 					return 1, err
 				}
@@ -411,22 +421,24 @@ loop:
 				number := binary.NativeEndian.Uint64(info[24:32])
 				if t.launch {
 					t.launch = number != syscallNumberOf("execve")
+					if !t.launch && t.call != nil {
+						t.call.start = time.Now()
+					}
 					break
 				}
 
-				c := &call{number: number, paths: map[int]string{}, start: time.Now()}
+				c := &call{number: number, paths: map[int]string{}}
 				for i := range c.args {
 					c.args[i] = binary.NativeEndian.Uint64(info[32+i*8:])
 				}
 
 				name := syscallName(number)
-				// raw mode, skip the ptrace reads
-				if !opts.raw {
-					if opts.hexDump && !opts.summary && (name == "write" || name == "pwrite64") {
-						c.buf, c.dump = decodeBuffer(tid, c, 0, true)
+				if !opts.raw && !opts.summary {
+					if opts.hexDump && (name == "write" || name == "pwrite64") {
+						c.buf, c.dump = decodeBuffer(tid, c, 0, true, opts.preview)
 					}
 
-					if opts.showFD && !opts.summary {
+					if opts.showFD {
 						for i, label := range argNames[number] {
 							switch label {
 							case "fd", "dfd", "epfd", "oldfd", "newfd", "olddfd", "newdfd", "from_dfd", "to_dfd", "mountdirfd",
@@ -437,25 +449,27 @@ loop:
 					}
 
 					for _, i := range pathArgs[name] {
-						c.paths[i] = readString(tid, c.args[i])
+						c.paths[i] = readString(tid, c.args[i], opts.preview)
 					}
 
 					if i, ok := argvArgs[name]; ok {
 						// envp stays raw, unbounded and not useful
-						c.argv = readStrings(tid, c.args[i])
+						c.argv = readStrings(tid, c.args[i], opts.preview)
 					}
 				}
+				c.start = time.Now()
 				t.call = c
 			case 2:
 				if t.call != nil && !t.launch {
+					t.call.elapsed = time.Since(t.call.start)
 					result := int64(binary.NativeEndian.Uint64(info[24:32]))
 					failed := info[32] != 0
-					if !opts.raw {
+					if !opts.raw && !opts.summary && t.call.elapsed >= opts.minDuration {
 						if t.call.buf == "" {
-							t.call.buf, t.call.dump = decodeBuffer(tid, t.call, result, opts.hexDump && !opts.summary)
+							t.call.buf, t.call.dump = decodeBuffer(tid, t.call, result, opts.hexDump, opts.preview)
 						}
 
-						if opts.showFD && !opts.summary && !failed && result >= 0 && returnsFD(t.call) {
+						if opts.showFD && !failed && result >= 0 && returnsFD(t.call) {
 							t.call.resultFD = fdTarget(tid, int32(result))
 						}
 					}
@@ -570,6 +584,9 @@ func threadIDs(tgid int) ([]int, error) {
 }
 
 func reportCall(opts options, tid int, c *call, result int64, failed bool, counts map[string]totals, start time.Time) error {
+	if c.elapsed < opts.minDuration {
+		return nil
+	}
 	name := syscallName(c.number)
 	// -Z wins when both filters are given
 	if !matchFilter(opts.filterSet, name) || (opts.failed && !failed) || (opts.passing && !opts.failed && failed) {
@@ -581,13 +598,18 @@ func reportCall(opts options, tid int, c *call, result int64, failed bool, count
 		if failed {
 			total.failed++
 		}
-		total.duration += time.Since(c.start)
+		total.duration += c.elapsed
 
 		counts[name] = total
 		return nil
 	}
 	if opts.json {
-		data, err := json.Marshal(jsonCallFor(tid, c, result, failed, opts.raw))
+		record := jsonCallFor(tid, c, result, failed, opts.raw)
+		if opts.timing {
+			ns := c.elapsed.Nanoseconds()
+			record.DurationNS = &ns
+		}
+		data, err := json.Marshal(record)
 		if err != nil {
 			return fmt.Errorf("encode call: %w", err)
 		}
@@ -607,6 +629,9 @@ func reportCall(opts options, tid int, c *call, result int64, failed bool, count
 	}
 
 	line := prefix + formatCall(p, tid, c, result, failed, opts)
+	if opts.timing {
+		line += " " + p.wrap(p.dim, "<"+c.elapsed.String()+">")
+	}
 	if c.dump != "" {
 		line += "\n" + colourDump(p, c.dump)
 	}
@@ -615,13 +640,14 @@ func reportCall(opts options, tid int, c *call, result int64, failed bool, count
 }
 
 type jsonCall struct {
-	PID      int       `json:"pid"`
-	Syscall  string    `json:"syscall"`
-	Args     []jsonArg `json:"args"`
-	Result   *int64    `json:"result"`
-	Error    string    `json:"error,omitempty"`
-	FDTarget string    `json:"fd_target,omitempty"`
-	HexDump  string    `json:"hexdump,omitempty"`
+	PID        int       `json:"pid"`
+	Syscall    string    `json:"syscall"`
+	Args       []jsonArg `json:"args"`
+	Result     *int64    `json:"result"`
+	Error      string    `json:"error,omitempty"`
+	FDTarget   string    `json:"fd_target,omitempty"`
+	HexDump    string    `json:"hexdump,omitempty"`
+	DurationNS *int64    `json:"duration_ns,omitempty"`
 }
 
 type jsonArg struct {
@@ -750,22 +776,23 @@ func peekWords(pid int, addr uintptr, max int64, stopAtNUL bool) []byte {
 	return data
 }
 
-func readString(pid int, addr uint64) string {
+func previewString(value string, limit int) string {
+	if len(value) > limit {
+		return value[:limit] + "..."
+	}
+	return value
+}
+
+func readString(pid int, addr uint64, limit int) string {
 	if addr == 0 {
 		return ""
 	}
 
-	data := peekWords(pid, uintptr(addr), 256, true)
-	for i, b := range data {
-		if b == 0 {
-			return string(data[:i])
-		}
+	if limit == 0 {
+		limit = 256
 	}
-
-	if len(data) == 256 {
-		return string(data) + "..."
-	}
-	return string(data)
+	data := peekWords(pid, uintptr(addr), int64(limit)+1, true)
+	return previewString(strings.TrimSuffix(string(data), "\x00"), limit)
 }
 
 const previewSize = 16
@@ -796,10 +823,13 @@ func previewCount(c *call, result, limit int64) (bufferSpec, int64, bool) {
 	return spec, count, false
 }
 
-func decodeBuffer(pid int, c *call, result int64, dump bool) (string, string) {
+func decodeBuffer(pid int, c *call, result int64, dump bool, previewBytes int) (string, string) {
 	limit := int64(previewSize)
 	if dump {
 		limit = 4096
+	}
+	if previewBytes > 0 {
+		limit = int64(previewBytes)
 	}
 
 	spec, count, truncated := previewCount(c, result, limit)
@@ -817,7 +847,7 @@ func decodeBuffer(pid int, c *call, result int64, dump bool) (string, string) {
 	}
 
 	preview := fmt.Sprintf("%q", data)
-	if truncated || dump && int64(len(data)) < count {
+	if truncated || int64(len(data)) < count {
 		preview += "..."
 	}
 	return preview, ""
@@ -850,7 +880,7 @@ func returnsFD(c *call) bool {
 	return false
 }
 
-func readStrings(pid int, addr uint64) []string {
+func readStrings(pid int, addr uint64, limit int) []string {
 	if addr == 0 {
 		return []string{}
 	}
@@ -862,16 +892,16 @@ func readStrings(pid int, addr uint64) []string {
 			if i == 0 {
 				return nil
 			}
-			break
+			return append(list, "...")
 		}
 
 		ptr := wordValue(word)
 		if ptr == 0 {
 			return list
 		}
-		list = append(list, readString(pid, ptr))
+		list = append(list, readString(pid, ptr, limit))
 	}
-	// "..." only when the word past the cap isn't NULL
+	// a NULL after exactly 64 arguments means the list is complete
 	if word := peekWords(pid, uintptr(addr)+64*wordSize, int64(wordSize), false); len(word) == int(wordSize) && wordValue(word) == 0 {
 		return list
 	}

@@ -6,28 +6,33 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
+	"time"
 )
 
 type options struct {
-	pid       int
-	follow    bool
-	forward   bool
-	failed    bool
-	passing   bool
-	raw       bool
-	hexDump   bool
-	showFD    bool
-	multiline bool
-	numbers   bool
-	relative  bool
-	summary   bool
-	json      bool
-	filter    string
-	filterSet map[string]bool
-	output    io.Writer
-	colour    bool
-	version   bool
+	pid         int
+	follow      bool
+	forward     bool
+	failed      bool
+	passing     bool
+	raw         bool
+	hexDump     bool
+	showFD      bool
+	multiline   bool
+	numbers     bool
+	relative    bool
+	timing      bool
+	minDuration time.Duration
+	preview     int
+	summary     bool
+	json        bool
+	filter      string
+	filterSet   map[string]bool
+	output      io.Writer
+	colour      bool
+	version     bool
 }
 
 var version = "dev"
@@ -59,6 +64,16 @@ func main() {
 	flag.BoolVar(&opts.multiline, "m", false, "print one argument per line")
 	flag.BoolVar(&opts.numbers, "N", false, "prefix calls with the syscall number")
 	flag.BoolVar(&opts.relative, "r", false, "prefix calls with time since start")
+	flag.BoolVar(&opts.timing, "T", false, "show elapsed time per syscall")
+	flag.DurationVar(&opts.minDuration, "min-duration", 0, "hide calls shorter than this duration")
+	flag.Func("s", "limit string and buffer previews to `bytes` (1-65536)", func(value string) error {
+		n, err := strconv.Atoi(value)
+		if err != nil || n < 1 || n > 65536 {
+			return fmt.Errorf("expected 1 to 65536 bytes")
+		}
+		opts.preview = n
+		return nil
+	})
 	flag.BoolVar(&opts.summary, "c", false, "show syscall counts and total time")
 	flag.BoolVar(&opts.json, "j", false, "print calls as JSON lines")
 	flag.BoolVar(&noColour, "no-color", false, "disable colour output")
@@ -66,6 +81,7 @@ func main() {
 	flag.StringVar(&output, "o", "", "write trace to a file")
 	flag.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: x9 [options] -- command [args...]")
+		fmt.Fprintln(os.Stderr, "       x9 [options] -p pid")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -78,6 +94,11 @@ func main() {
 	args := flag.Args()
 	if (opts.pid > 0) == (len(args) > 0) || opts.pid < 0 {
 		flag.Usage()
+		os.Exit(2)
+	}
+
+	if opts.minDuration < 0 {
+		fmt.Fprintln(os.Stderr, "--min-duration cannot be negative")
 		os.Exit(2)
 	}
 

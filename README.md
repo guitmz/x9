@@ -12,19 +12,17 @@ x9 started as a reimplementation of [grace](https://github.com/liamg/grace). I w
 
 Get it from the GitHub release, via `go install github.com/guitmz/x9@latest` or build it yourself. 
 
-For `amd64` for example, run `go run ./gen -arch amd64` to fetch updated tables from [syscall.sh](https://syscall.sh) and then `go build .` from the project folder.
-
-Before a cross build, run `go run ./gen -all -fetch` to download the missing tables for every supported architecture. Then `go generate ./...` runs the full flow.
-
-The generated files are also included in the repository but might not be up to date. A new version should be published whenever a new syscall is added to the kernel.
+The generated tables are checked in, so `go build .` is enough. To regenerate the amd64 table, run `go run ./gen -arch amd64 -fetch`. Use `go generate ./...` for all architectures. The generator downloads missing JSON files and reuses the ones in `gen/`.
 
 ## Usage
 
 ```
 usage: x9 [options] -- command [args...]
+       x9 [options] -p pid
   -F	forward traced process stdio to the terminal
   -N	prefix calls with the syscall number
   -R	show raw hex values
+  -T	show elapsed time per syscall
   -V	print version and exit
   -Z	show failed calls
   -c	show syscall counts and total time
@@ -33,6 +31,8 @@ usage: x9 [options] -- command [args...]
   -f	follow child processes
   -j	print calls as JSON lines
   -m	print one argument per line
+  -min-duration duration
+    	hide calls shorter than this duration
   -no-color
     	disable colour output
   -o string
@@ -40,24 +40,26 @@ usage: x9 [options] -- command [args...]
   -p int
     	attach to a process
   -r	prefix calls with time since start
+  -s bytes
+    	limit string and buffer previews to bytes (1-65536)
   -x	dump buffers longer than 16 bytes in hex
   -y	show file descriptor targets
   -z	show passing calls
 ```
 
-By default, x9 suppresses the command’s output and writes the trace to stderr. The first call is the initial `execve`. Use `-F` to see the command’s output too.
+Run `x9 -- command` to trace a command from its first `execve`, or `x9 -p PID` to attach. Use `-F` if you want to see the command's output too.
 
-To see which files `cat` opens and reads, run
-
-```sh
-x9 -e trace=openat,read -- cat /etc/hostname
-```
-
-To save failed calls as JSON lines, run
+Text goes to stderr, JSON lines (`-j`) to stdout. Use `-o` to write either to a file.
 
 ```sh
-x9 -j -Z -- cat /missing > failures.jsonl
+x9 -T --min-duration 10ms -- sleep 1
+x9 -s 64 -e trace=openat,read -- cat /etc/hostname
+x9 -j -T -Z -- cat /missing > failures.jsonl
 ```
+
+`-T` shows how long each call took (`duration_ns` in JSON). The first example skips calls under 10 ms. The same filter works with `-c` if you only want those calls in the summary.
+
+See [x9(1)](x9.1) for preview limits, hex dumps and the full list of options. Run `man -l ./x9.1` from the project directory.
 
 ## Acknowledgements
 

@@ -169,6 +169,26 @@ func TestTraceQuietByDefault(t *testing.T) {
 	}
 }
 
+func TestTraceTimedWrite(t *testing.T) {
+	var output bytes.Buffer
+	code, err := trace([]string{"/bin/sh", "-c", "printf abcdef"}, options{
+		filter: "trace=write", preview: 3, timing: true, minDuration: time.Nanosecond,
+		json: true, output: &output,
+	})
+	skipIfPtraceDenied(t, err)
+	if err != nil || code != 0 {
+		t.Fatalf("trace returned %d and %v", code, err)
+	}
+
+	var got jsonCall
+	if err := json.Unmarshal(output.Bytes(), &got); err != nil {
+		t.Fatalf("decode trace %q: %v", output.String(), err)
+	}
+	if got.DurationNS == nil || *got.DurationNS < 1 || len(got.Args) != 3 || got.Args[1].Value != `"abc"...` {
+		t.Fatalf("unexpected timed write: %s", output.String())
+	}
+}
+
 func TestTraceSummaryDuration(t *testing.T) {
 	var output bytes.Buffer
 	code, err := trace([]string{"/bin/sh", "-c", "cat /dev/null"}, options{

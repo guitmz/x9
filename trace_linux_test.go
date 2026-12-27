@@ -364,11 +364,11 @@ func TestTraceFollowStopCont(t *testing.T) {
 }
 
 func TestReadStrings(t *testing.T) {
-	if got := readStrings(0, 0); got == nil || len(got) != 0 {
+	if got := readStrings(0, 0, 256); got == nil || len(got) != 0 {
 		t.Fatalf("null argv got %v", got)
 	}
 	// unreadable vector, keep the raw pointer
-	if got := readStrings(0, 1); got != nil {
+	if got := readStrings(0, 1, 256); got != nil {
 		t.Fatalf("unreadable argv vector got %v", got)
 	}
 }
@@ -528,6 +528,11 @@ func TestReportCallFilters(t *testing.T) {
 
 	if len(counts) != 0 {
 		t.Fatalf("filtered failed call counted %v", counts)
+	}
+
+	c.elapsed = 10 * time.Millisecond
+	if run(options{minDuration: c.elapsed}, false) == "" || run(options{minDuration: c.elapsed + 1}, false) != "" {
+		t.Fatal("duration filter should include calls at the threshold and exclude shorter ones")
 	}
 }
 
