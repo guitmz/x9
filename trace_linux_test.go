@@ -4,9 +4,11 @@ package main
 
 import (
 	"bytes"
+	"debug/elf"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -33,23 +35,26 @@ func skipIfPtraceDenied(t *testing.T, err error) {
 	}
 }
 
-// pin the audit ids so an arch entry can't drift.
-// from AUDIT_ARCH_* in linux/audit.h, EM_* in linux/elf-em.h
 func TestAuditArchs(t *testing.T) {
+	// ELF machine plus the Linux word size and byte order bits
+	const (
+		wide = 1 << 31
+		le   = 1 << 30
+	)
 	want := map[string]uint32{
-		"386":      0x40000003,
-		"amd64":    0xC000003E,
-		"arm":      0x40000028,
-		"arm64":    0xC00000B7,
-		"loong64":  0xC0000102,
-		"mips":     0x00000008,
-		"mipsle":   0x40000008,
-		"mips64":   0x80000008,
-		"mips64le": 0xC0000008,
-		"ppc64":    0x80000015,
-		"ppc64le":  0xC0000015,
-		"riscv64":  0xC00000F3,
-		"s390x":    0x80000016,
+		"386":      le | uint32(elf.EM_386),
+		"amd64":    wide | le | uint32(elf.EM_X86_64),
+		"arm":      le | uint32(elf.EM_ARM),
+		"arm64":    wide | le | uint32(elf.EM_AARCH64),
+		"loong64":  wide | le | uint32(elf.EM_LOONGARCH),
+		"mips":     uint32(elf.EM_MIPS),
+		"mipsle":   le | uint32(elf.EM_MIPS),
+		"mips64":   wide | uint32(elf.EM_MIPS),
+		"mips64le": wide | le | uint32(elf.EM_MIPS),
+		"ppc64":    wide | uint32(elf.EM_PPC64),
+		"ppc64le":  wide | le | uint32(elf.EM_PPC64),
+		"riscv64":  wide | le | uint32(elf.EM_RISCV),
+		"s390x":    wide | uint32(elf.EM_S390),
 	}
 	if len(auditArchs) != len(want) {
 		t.Fatalf("auditArchs has %d entries, want %d", len(auditArchs), len(want))
@@ -58,6 +63,67 @@ func TestAuditArchs(t *testing.T) {
 		if got := auditArchs[arch]; got != value {
 			t.Errorf("auditArchs[%q] = %#x, want %#x", arch, got, value)
 		}
+	}
+}
+
+func TestAttachWaitErrorDetaches(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	cmd := exec.Command("sleep", "30")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	}()
+
+	pid := cmd.Process.Pid
+	waitErr := errors.New("injected wait failure")
+	failWait := func(int, *syscall.WaitStatus, int, *syscall.Rusage) (int, error) {
+		return -1, waitErr
+	}
+	_, err := attachThreads(pid, 0, make(map[int]*task), failWait)
+	if !errors.Is(err, waitErr) {
+		skipIfPtraceDenied(t, err)
+		t.Fatalf("attach returned %v, want injected wait error", err)
+	}
+	if tracer, ok := statusValue(pid, "TracerPid"); !ok || tracer != 0 {
+		t.Fatalf("after failed attach: TracerPid=%d, readable=%t", tracer, ok)
+	}
+}
+
+func TestWaitAttached(t *testing.T) {
+	tasks := make(map[int]*task)
+	code := 0
+	interrupted := false
+	wait := func(tid int, st *syscall.WaitStatus, _ int, _ *syscall.Rusage) (int, error) {
+		switch tid {
+		case 10:
+			if !interrupted {
+				interrupted = true
+				return -1, syscall.EINTR
+			}
+			*st = 7 << 8
+		case 11:
+			*st = syscall.WaitStatus(syscall.SIGTERM)
+		case 12:
+			return -1, syscall.ECHILD
+		case 13:
+			*st = 0x7f | syscall.WaitStatus(syscall.SIGSTOP)<<8
+		}
+		return tid, nil
+	}
+	if err := waitAttached([]int{10, 11}, tasks, 10, &code, wait); err != nil {
+		t.Fatal(err)
+	}
+	if code != 7 || len(tasks) != 0 {
+		t.Fatalf("leader exit code %d, remaining tasks %v", code, tasks)
+	}
+	err := waitAttached([]int{12, 13}, tasks, 10, &code, wait)
+	if !errors.Is(err, syscall.ECHILD) || len(tasks) != 1 || tasks[13] == nil || !tasks[13].stopped {
+		t.Fatalf("wait error %v, remaining tasks %v", err, tasks)
 	}
 }
 
@@ -143,7 +209,7 @@ func TestTraceeExecHelper(t *testing.T) {
 	if err := syscall.Pipe2(fds[:], syscall.O_CLOEXEC); err != nil {
 		t.Fatal(err)
 	}
-	defer syscall.Close(fds[1])
+	defer func() { _ = syscall.Close(fds[1]) }()
 
 	var buf [1]byte
 	_, _ = syscall.Read(fds[0], buf[:])
@@ -373,9 +439,30 @@ func TestReadStrings(t *testing.T) {
 	}
 }
 
+func TestPartialArgv(t *testing.T) {
+	got := readArgv(func(i int) (uint64, bool) {
+		switch i {
+		case 0:
+			return 1, true
+		case 1:
+			return 0, false
+		default:
+			t.Fatalf("read argv[%d] after unreadable entry", i)
+			return 0, false
+		}
+	}, func(uint64) string { return "cat" })
+	if !slices.Equal(got, []string{"cat", "..."}) {
+		t.Fatalf("partial argv got %q", got)
+	}
+}
+
 func TestDecodeTablesIgnoreUnknownSyscall(t *testing.T) {
 	// keyed by name, unknown numbers decode nothing
-	name := syscallName(^uint64(0))
+	number := syscallNumberOf("no_such_syscall")
+	if number != unknownSyscall {
+		t.Fatalf("unknown syscall resolved to %d", number)
+	}
+	name := syscallName(number)
 	if _, ok := pathArgs[name]; ok {
 		t.Fatalf("path arguments for %s", name)
 	}

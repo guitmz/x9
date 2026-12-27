@@ -12,11 +12,9 @@ x9 started as a reimplementation of [grace](https://github.com/liamg/grace). I w
 
 Get it from the GitHub release, via `go install github.com/guitmz/x9@latest` or build it yourself. 
 
-For `amd64` for example, run `go run ./gen -arch amd64` to fetch updated tables from [syscall.sh](https://syscall.sh) and then `go build .` from the project folder.
+The generated tables are checked in, so you can build x9 with `go build .`.
 
-Before a cross build, run `go run ./gen -all -fetch` to download the missing tables for every supported architecture. Then `go generate ./...` runs the full flow.
-
-The generated files are also included in the repository but might not be up to date. A new version should be published whenever a new syscall is added to the kernel.
+Run `go run ./gen -arch amd64 -fetch` to regenerate the amd64 table or `go generate ./...` for all architectures. The generator downloads missing JSON files from [syscall.sh](https://syscall.sh) and reuses the ones already in `gen/`.
 
 ## Usage
 
@@ -45,17 +43,15 @@ usage: x9 [options] -- command [args...]
   -z	show passing calls
 ```
 
-By default, x9 suppresses the command’s output and writes the trace to stderr. The first call is the initial `execve`. Use `-F` to see the command’s output too.
+An unfiltered command launch starts with `execve`. Attaching with `-p` picks up a running process. Pass `-F` to see the launched command's output.
 
-To see which files `cat` opens and reads, run
+Unless you specify a file with `-o`, x9 writes text traces to stderr and JSON lines (`-j`) to stdout.
 
 ```sh
+# Files opened and read by cat
 x9 -e trace=openat,read -- cat /etc/hostname
-```
 
-To save failed calls as JSON lines, run
-
-```sh
+# Only failed calls, one JSON object per line
 x9 -j -Z -- cat /missing > failures.jsonl
 ```
 
