@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -363,6 +364,25 @@ func TestTraceFollowStopCont(t *testing.T) {
 	}
 }
 
+func TestSocketAddress(t *testing.T) {
+	for _, tc := range []struct {
+		family uint16
+		data   []byte
+		want   string
+	}{
+		{syscall.AF_INET, []byte{2: 1, 3: 187, 4: 127, 7: 1, 15: 0}, "127.0.0.1:443"},
+		{syscall.AF_INET6, []byte{3: 80, 23: 1, 27: 0}, "[::1]:80"},
+		{syscall.AF_UNIX, []byte("\x00\x00/tmp/s\x00pad"), "/tmp/s"},
+		{syscall.AF_UNIX, []byte("\x00\x00\x00a\x00b"), "@a\x00b"},
+		{syscall.AF_INET, make([]byte, 4), ""},
+	} {
+		binary.NativeEndian.PutUint16(tc.data, tc.family)
+		if got := socketAddress(tc.data, 0); got != tc.want {
+			t.Errorf("%x: got %q, want %q", tc.data, got, tc.want)
+		}
+	}
+}
+
 func TestReadStrings(t *testing.T) {
 	if got := readStrings(0, 0, 256); got == nil || len(got) != 0 {
 		t.Fatalf("null argv got %v", got)
@@ -440,7 +460,7 @@ func TestExitCode(t *testing.T) {
 }
 
 func TestRawArgValues(t *testing.T) {
-	c := &call{number: syscallNumberOf("execve"), args: [6]uint64{0xdead, 0xbeef, 1, 2, 3, 4}, paths: map[int]string{0: "/bin/true"}, argv: []string{"/bin/true"}}
+	c := &call{number: syscallNumberOf("execve"), args: [6]uint64{0xdead, 0xbeef, 1, 2, 3, 4}, quoted: map[int]string{0: "/bin/true"}, argv: []string{"/bin/true"}}
 	want := []string{"0xdead", "0xbeef", "0x1"}
 	if got := argValues("execve", c, true); !slices.Equal(got, want) {
 		t.Fatalf("raw values got %q, want %q", got, want)
@@ -453,7 +473,7 @@ func TestRawArgValues(t *testing.T) {
 }
 
 func TestSyntheticArgValues(t *testing.T) {
-	c := &call{number: syscallNumberOf("execve"), synthetic: true, paths: map[int]string{0: "/bin/true"}, argv: []string{"/bin/true"}}
+	c := &call{number: syscallNumberOf("execve"), synthetic: true, quoted: map[int]string{0: "/bin/true"}, argv: []string{"/bin/true"}}
 	want := []string{`"/bin/true"`, `["/bin/true"]`, "?"}
 	if got := argValues("execve", c, false); !slices.Equal(got, want) {
 		t.Fatalf("synthetic values got %q, want %q", got, want)

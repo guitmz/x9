@@ -496,7 +496,7 @@ func TestTraceAttachThreads(t *testing.T) {
 }
 
 func TestFormatCallArgv(t *testing.T) {
-	c := &call{number: 322, args: [6]uint64{1, 2, 0xdead}, paths: map[int]string{1: "/bin/true"}, argv: []string{"/bin/true", "--", "flag"}}
+	c := &call{number: 322, args: [6]uint64{1, 2, 0xdead}, quoted: map[int]string{1: "/bin/true"}, argv: []string{"/bin/true", "--", "flag"}}
 	got := formatCall(palette{}, 42, c, 0, false, options{})
 	want := `execveat(dfd=0x1, filename="/bin/true", argv=["/bin/true", "--", "flag"], envp=0x0, flags=0x0) = 0`
 	if got != want {
@@ -505,7 +505,7 @@ func TestFormatCallArgv(t *testing.T) {
 }
 
 func TestFormatCall(t *testing.T) {
-	c := &call{number: 257, args: [6]uint64{1, 2}, paths: map[int]string{1: "/missing"}}
+	c := &call{number: 257, args: [6]uint64{1, 2}, quoted: map[int]string{1: "/missing"}}
 	got := formatCall(palette{}, 42, c, -2, true, options{follow: true})
 	if !strings.HasPrefix(got, "[42] openat(dfd=0x1, filename=\"/missing\",") || !strings.HasSuffix(got, "= -2 ENOENT (no such file or directory)") {
 		t.Fatalf("unexpected output %q", got)
@@ -513,21 +513,21 @@ func TestFormatCall(t *testing.T) {
 }
 
 func TestFormatCallArgvFallback(t *testing.T) {
-	unreadable := &call{number: 59, args: [6]uint64{0xdead, 0xdead}, paths: map[int]string{}}
+	unreadable := &call{number: 59, args: [6]uint64{0xdead, 0xdead}, quoted: map[int]string{}}
 	got := formatCall(palette{}, 42, unreadable, -14, true, options{})
 	want := `execve(filename=0xdead, argv=0xdead, envp=0x0) = -14 EFAULT (bad address)`
 	if got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 
-	empty := &call{number: 59, args: [6]uint64{0xdead}, paths: map[int]string{}, argv: []string{}}
+	empty := &call{number: 59, args: [6]uint64{0xdead}, quoted: map[int]string{}, argv: []string{}}
 	if got := formatCall(palette{}, 42, empty, 0, false, options{}); !strings.Contains(got, "execve(filename=0xdead, argv=[],") {
 		t.Fatalf("null argv not rendered as empty list %q", got)
 	}
 }
 
 func TestFormatCallPalette(t *testing.T) {
-	c := &call{number: 257, args: [6]uint64{1, 2}, paths: map[int]string{1: "/missing"}}
+	c := &call{number: 257, args: [6]uint64{1, 2}, quoted: map[int]string{1: "/missing"}}
 	p := palette{dim: "<dim>", args: [3]string{"<a0>", "<a1>", "<a2>"}, ok: "<ok>", err: "<err>"}
 	got := formatCall(p, 42, c, -2, true, options{follow: true})
 	want := `<dim>[42]` + reset + ` openat` + `<dim>(` + reset +
@@ -546,7 +546,7 @@ func TestFormatCallPalette(t *testing.T) {
 }
 
 func TestFormatCallMultiline(t *testing.T) {
-	c := &call{number: 257, args: [6]uint64{0xffffffffffffff9c, 0x1, syscall.O_RDONLY | syscall.O_CLOEXEC}, paths: map[int]string{1: "/etc/ld.so.cache"}}
+	c := &call{number: 257, args: [6]uint64{0xffffffffffffff9c, 0x1, syscall.O_RDONLY | syscall.O_CLOEXEC}, quoted: map[int]string{1: "/etc/ld.so.cache"}}
 	want := "openat(\n" +
 		"  dfd = AT_FDCWD,\n" +
 		"  filename = \"/etc/ld.so.cache\",\n" +
@@ -590,7 +590,7 @@ func TestSymbolicArgs(t *testing.T) {
 		t.Fatalf("unknown syscall shape changed %q", got)
 	}
 
-	rename := &call{number: 264, args: [6]uint64{0xffffff9c, 0xdead, 0xffffff9c, 0xbeef}, paths: map[int]string{1: "/old", 3: "/new"}}
+	rename := &call{number: 264, args: [6]uint64{0xffffff9c, 0xdead, 0xffffff9c, 0xbeef}, quoted: map[int]string{1: "/old", 3: "/new"}}
 	if got := formatCall(palette{}, 42, rename, 0, false, options{}); !strings.Contains(got, `olddfd=AT_FDCWD, oldname="/old", newdfd=AT_FDCWD, newname="/new"`) {
 		t.Fatalf("renameat values not symbolic %q", got)
 	}
@@ -626,7 +626,7 @@ func TestTraceJSONLines(t *testing.T) {
 }
 
 func TestFormatJSONCall(t *testing.T) {
-	c := &call{number: 257, args: [6]uint64{0xffffffffffffff9c, 2, syscall.O_RDONLY}, paths: map[int]string{1: "/missing"}}
+	c := &call{number: 257, args: [6]uint64{0xffffffffffffff9c, 2, syscall.O_RDONLY}, quoted: map[int]string{1: "/missing"}}
 	got, err := json.Marshal(jsonCallFor(42, c, -2, true, false))
 	if err != nil {
 		t.Fatal(err)

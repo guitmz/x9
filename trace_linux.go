@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -27,7 +28,7 @@ import (
 type call struct {
 	number     uint64
 	args       [6]uint64
-	paths      map[int]string
+	quoted     map[int]string
 	fds        [6]string
 	resultFD   string
 	argv       []string
@@ -180,7 +181,7 @@ func trace(args []string, opts options) (int, error) {
 					argv[i] = previewString(arg, opts.preview)
 				}
 			}
-			tasks[pid].call = &call{number: number, paths: map[int]string{0: argv[0]}, argv: argv, start: start, synthetic: true}
+			tasks[pid].call = &call{number: number, quoted: map[int]string{0: argv[0]}, argv: argv, start: start, synthetic: true}
 		}
 
 		// seize drops injected signals, so send a real SIGCONT
@@ -424,7 +425,7 @@ loop:
 					break
 				}
 
-				c := &call{number: number, paths: map[int]string{}}
+				c := &call{number: number, quoted: map[int]string{}}
 				for i := range c.args {
 					c.args[i] = binary.NativeEndian.Uint64(info[32+i*8:])
 				}
@@ -445,8 +446,12 @@ loop:
 						}
 					}
 
+					if name == "connect" || name == "bind" {
+						c.quoted[1] = readSocketAddress(tid, c.args[1], uint32(c.args[2]), opts.preview)
+					}
+
 					for _, i := range pathArgs[name] {
-						c.paths[i] = readString(tid, c.args[i], opts.preview)
+						c.quoted[i] = readString(tid, c.args[i], opts.preview)
 					}
 
 					if i, ok := argvArgs[name]; ok {
@@ -878,6 +883,60 @@ func decodeBuffer(pid int, c *call, result int64, dump bool, previewBytes int) (
 	return preview, ""
 }
 
+func readSocketAddress(pid int, ptr uint64, size uint32, limit int) string {
+	if ptr == 0 || size < 2 || size > 128 {
+		return ""
+	}
+	data := peekWords(pid, uintptr(ptr), int64(size), false)
+	if len(data) != int(size) {
+		return ""
+	}
+	return socketAddress(data, limit)
+}
+
+func socketAddress(data []byte, limit int) string {
+	if len(data) < 2 {
+		return ""
+	}
+	var addr netip.Addr
+	switch binary.NativeEndian.Uint16(data) {
+	case syscall.AF_INET:
+		if len(data) < syscall.SizeofSockaddrInet4 {
+			return ""
+		}
+		addr = netip.AddrFrom4([4]byte(data[4:8]))
+	case syscall.AF_INET6:
+		// older sockaddr_in6 layouts end just before the scope ID
+		if len(data) < 24 {
+			return ""
+		}
+		addr = netip.AddrFrom16([16]byte(data[8:24]))
+		if len(data) >= syscall.SizeofSockaddrInet6 {
+			if scope := binary.NativeEndian.Uint32(data[24:]); scope != 0 {
+				addr = addr.WithZone(strconv.FormatUint(uint64(scope), 10))
+			}
+		}
+	case syscall.AF_UNIX:
+		if len(data) <= 2 || len(data) > syscall.SizeofSockaddrUnix {
+			return ""
+		}
+		name := string(data[2:])
+		if name[0] == 0 {
+			// abstract names can contain NULs
+			name = "@" + name[1:]
+		} else {
+			name, _, _ = strings.Cut(name, "\x00")
+		}
+		if limit > 0 {
+			return previewString(name, limit)
+		}
+		return name
+	default:
+		return ""
+	}
+	return netip.AddrPortFrom(addr, binary.BigEndian.Uint16(data[2:4])).String()
+}
+
 func fdTarget(pid int, fd int32) string {
 	if fd == -100 {
 		return "AT_FDCWD"
@@ -1108,8 +1167,8 @@ func argValues(name string, c *call, raw bool) []string {
 			}
 		}
 
-		if path, ok := c.paths[i]; ok && path != "" {
-			args[i] = fmt.Sprintf("%q", path)
+		if value := c.quoted[i]; value != "" {
+			args[i] = strconv.Quote(value)
 		}
 
 		if target := c.fds[i]; target != "" {

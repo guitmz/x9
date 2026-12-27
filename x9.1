@@ -1,0 +1,159 @@
+.TH X9 1 "December 2026" "x9" "User Commands"
+.SH NAME
+x9 \- trace Linux system calls
+.SH SYNOPSIS
+.B x9
+.RI [ options ]
+.B \-\-
+.I command
+.RI [ argument ...]
+.br
+.B x9
+.RI [ options ]
+.B \-p
+.I pid
+.SH DESCRIPTION
+x9 runs a command or attaches to a process and prints its system calls.
+Text traces go to standard error by default. The traced command's standard
+input, output, and error are suppressed unless
+.B \-F
+is used. An unfiltered command launch starts with
+.BR execve .
+x9 requires Linux 5.3 or later and ptrace access to the target.
+.SH OPTIONS
+.TP
+.BI \-p " pid"
+Attach to the process with this ID. Do not give a command with this option.
+.TP
+.B \-f
+Follow child processes created by fork, vfork, or clone.
+.TP
+.B \-F
+Forward the traced command's standard input, output, and error to x9's
+corresponding standard streams.
+With
+.B \-j
+and default output, the command's standard output is sent to standard error
+so standard output remains JSON.
+.TP
+.BI "\-e trace=" item[,item...]
+Trace the listed syscall names or categories.
+Unknown names and categories are errors.
+.B %file
+includes filesystem calls and descriptor I/O,
+.B %network
+socket operations,
+.B %process
+process control, and
+.B %memory
+memory management.
+Filtering uses the syscall name, so
+.B read
+on a socket matches
+.BR %file .
+.TP
+.B \-Z
+Show failed calls only. When combined with
+.BR \-z ,
+this option takes precedence.
+.TP
+.B \-z
+Show successful calls only, unless
+.B \-Z
+is also set.
+.TP
+.B \-T
+Append each call's elapsed time in Go duration form, such as
+.BR <142.381ms> .
+In JSON output, elapsed time is the integer
+.B duration_ns
+field, in nanoseconds. The elapsed time includes scheduling delays.
+.TP
+.BI \-\-min\-duration " duration"
+Show only calls at least this long and omit shorter calls from summary counts.
+The value must be nonnegative and uses Go duration syntax, such as
+.BR 10ms ,
+.BR 250us ,
+or
+.BR 1.5s .
+.TP
+.BI \-s " bytes"
+Set the maximum preview size for strings and buffers, from 1 through 65536
+bytes. This also sets the maximum size of a buffer hex dump when
+.BR \-x
+is used. By default, x9 reads up to 256 bytes per string from the traced
+process, 16 bytes per buffer, or 4096 bytes per hex dump.
+.TP
+.B \-x
+Show a hexadecimal dump when the captured buffer exceeds 16 bytes.
+Smaller previews stay inline.
+.TP
+.B \-R
+Show raw hexadecimal values instead of decoded argument values.
+.TP
+.B \-y
+Show targets for file descriptor arguments when available.
+.TP
+.B \-m
+Print one argument per line.
+.TP
+.B \-N
+Prefix calls with their syscall number. Not available with
+.BR \-j .
+.TP
+.B \-r
+Prefix calls with time since tracing started. Not available with
+.BR \-j .
+.TP
+.B \-c
+Print syscall counts, error counts, total elapsed time, percentage, and
+microseconds per call instead of individual calls. The summary is a text
+table even when combined with
+.BR \-j .
+.TP
+.B \-j
+Write one JSON object per line to standard output. Use
+.B \-o
+to redirect JSON to a file. The call object includes the process ID, syscall,
+named arguments, and result. Failures include an error field.
+.TP
+.BI \-o " file"
+Write trace output to a file, replacing its previous contents.
+.TP
+.B \-no\-color
+Disable coloured text output.
+.TP
+.B \-V
+Print the x9 version and exit.
+.SH OUTPUT
+.B connect
+and
+.B bind
+show IPv4 and IPv6 addresses with ports, or Unix socket names.
+An initial @ denotes an abstract Unix socket.
+Unknown address families and unreadable addresses retain the raw pointer.
+.PP
+A trailing
+.B ...
+marks a truncated string or buffer.
+JSON stores argument values as strings and hex dumps in
+.BR hexdump .
+.PP
+If a thread exits during a call, x9 prints
+.B ?
+for the result. In JSON the result is null and the error field is absent.
+Timing ends when x9 observes the thread exit.
+.SH EXIT STATUS
+x9 returns the traced process's exit status, or 128 plus the signal number
+if a signal killed it. Usage errors return 2. Tracing and output errors return 1.
+.SH EXAMPLES
+.nf
+x9 \-e trace=openat,read \-\- cat /etc/hostname
+x9 \-T \-\-min\-duration 10ms \-\- sleep 1
+x9 \-p 1234 \-f \-j \-o trace.jsonl
+x9 \-F \-x \-s 64 \-\- cat /etc/hostname
+x9 \-Z \-\- cat /missing
+.fi
+.SH SEE ALSO
+.BR strace (1),
+.BR ptrace (2)
