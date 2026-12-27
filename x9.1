@@ -64,6 +64,9 @@ is also set.
 .TP
 .B \-S
 Report signal delivery with the receiving thread ID.
+Real-time names use the Linux kernel numbering, starting at
+.B SIGRTMIN
+(signal 32).
 Syscall filters do not apply to signals.
 With
 .BR \-j ,
@@ -90,8 +93,9 @@ or
 Set the maximum preview size for strings and buffers, from 1 through 65536
 bytes. This also sets the maximum size of a buffer hex dump when
 .BR \-x
-is used. By default, x9 reads up to 256 bytes per string from the traced
-process, 16 bytes per buffer, or 4096 bytes per hex dump.
+is used. Default previews show up to 256 bytes per string, 16 bytes per
+buffer or 4096 bytes per hex dump. x9 checks one extra byte for a string
+terminator. A partial read without a terminator ends in three dots.
 .TP
 .B \-x
 Show a hexadecimal dump when the captured buffer exceeds 16 bytes.
@@ -140,6 +144,12 @@ and
 .B bind
 show IPv4 and IPv6 addresses with ports, or Unix socket names.
 An initial @ denotes an abstract Unix socket.
+On architectures that multiplex these calls through
+.BR socketcall ,
+the nested operation appears in the args field.
+Use
+.B "\-e trace=socketcall"
+to select the outer call.
 Unknown address families and unreadable addresses retain the raw pointer.
 .PP
 A trailing

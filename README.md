@@ -65,9 +65,9 @@ x9 -j -T -Z -- cat /missing > failures.jsonl
 
 You can mix `%file`, `%network`, `%process` and `%memory` with syscall names. The curl example includes every `close`, even on regular files. To see `read` and `write` on sockets, add them explicitly or include `%file`.
 
-`-S` shows which thread received a signal, for example `[1234] --- SIGUSR1 ---`. With `-j`, signal lines look like `{"tid":1234,"signal":"SIGUSR1","number":10}`. Syscall filters leave these lines alone. Summary mode omits them.
+`-S` shows which thread received a signal, for example `[1234] --- SIGUSR1 ---`. With `-j`, signal lines look like `{"tid":1234,"signal":"SIGUSR1","number":10}`. Real-time signals use kernel numbering (`SIGRTMIN` is 32). Syscall filters leave these lines alone. Summary mode omits them.
 
-For `connect` and `bind`, x9 prints addresses like `127.0.0.1:443`, `[::1]:80`, `/run/docker.sock` or `@bus` for an abstract Unix socket. Use `-R` to see the pointer.
+For `connect` and `bind`, x9 prints addresses like `127.0.0.1:443`, `[::1]:80`, `/run/docker.sock` or `@bus` for an abstract Unix socket. On older ABIs, `socketcall` shows the nested operation in `args`. Use `-R` to see the pointer.
 
 See [x9(1)](x9.1) for preview limits, hex dumps and the full list of options. Run `man -l ./x9.1` from the project directory.
 

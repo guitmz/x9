@@ -4,6 +4,7 @@ package main
 
 import (
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 )
@@ -19,6 +20,7 @@ var signalNames = map[syscall.Signal]string{
 	syscall.SIGILL:    "SIGILL",
 	syscall.SIGINT:    "SIGINT",
 	syscall.SIGIO:     "SIGIO",
+	syscall.SIGKILL:   "SIGKILL",
 	syscall.SIGPIPE:   "SIGPIPE",
 	syscall.SIGPROF:   "SIGPROF",
 	syscall.SIGPWR:    "SIGPWR",
@@ -38,6 +40,25 @@ var signalNames = map[syscall.Signal]string{
 	syscall.SIGWINCH:  "SIGWINCH",
 	syscall.SIGXCPU:   "SIGXCPU",
 	syscall.SIGXFSZ:   "SIGXFSZ",
+}
+
+func signalName(sig syscall.Signal) string {
+	if name := signalNames[sig]; name != "" {
+		return name
+	}
+	// MIPS has SIGEMT at 7 and SIGUSR1 at 16. Other targets have SIGBUS and SIGSTKFLT.
+	switch sig {
+	case 7:
+		return "SIGEMT"
+	case 16:
+		return "SIGSTKFLT"
+	case 32:
+		return "SIGRTMIN"
+	}
+	if sig > 32 {
+		return "SIGRTMIN+" + strconv.Itoa(int(sig)-32)
+	}
+	return "SIG" + strconv.Itoa(int(sig))
 }
 
 const atFDCWD = -100

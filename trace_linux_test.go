@@ -434,6 +434,28 @@ func TestTraceFollowStopCont(t *testing.T) {
 	}
 }
 
+func TestSignalNames(t *testing.T) {
+	want := map[syscall.Signal]string{32: "SIGRTMIN", 34: "SIGRTMIN+2", 40: "SIGRTMIN+8"}
+	if strings.HasPrefix(runtime.GOARCH, "mips") {
+		want[7], want[16] = "SIGEMT", "SIGUSR1"
+	} else {
+		want[7], want[16] = "SIGBUS", "SIGSTKFLT"
+	}
+	for sig, name := range want {
+		if got := signalName(sig); got != name {
+			t.Errorf("signal %d: got %q, want %q", sig, got, name)
+		}
+	}
+}
+
+func TestStringPreview(t *testing.T) {
+	for data, want := range map[string]string{"ab": "ab...", "abc\x00": "abc", "abcd": "abc...", "": ""} {
+		if got := stringPreview([]byte(data), 3); got != want {
+			t.Errorf("%q: got %q, want %q", data, got, want)
+		}
+	}
+}
+
 func TestSocketAddress(t *testing.T) {
 	for _, tc := range []struct {
 		family uint16

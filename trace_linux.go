@@ -31,6 +31,7 @@ type call struct {
 	quoted     map[int]string
 	fds        [6]string
 	resultFD   string
+	socketCall string
 	argv       []string
 	buf        string
 	dump       string
@@ -381,8 +382,11 @@ loop:
 						}
 					}
 
-					if name == "connect" || name == "bind" {
+					switch name {
+					case "connect", "bind":
 						c.quoted[1] = readSocketAddress(tid, c.args[1], uint32(c.args[2]), opts.preview)
+					case "socketcall":
+						c.socketCall = readSocketCall(tid, c, opts.preview)
 					}
 
 					for _, i := range pathArgs[name] {
@@ -656,10 +660,7 @@ func threadIDs(tgid int) ([]int, error) {
 }
 
 func reportSignal(opts options, tid int, sig syscall.Signal, start time.Time) error {
-	name := signalNames[sig]
-	if name == "" {
-		name = sig.String()
-	}
+	name := signalName(sig)
 	if opts.json {
 		return json.NewEncoder(opts.output).Encode(struct {
 			TID    int            `json:"tid"`
@@ -914,7 +915,17 @@ func readString(pid int, addr uint64, limit int) string {
 		limit = 256
 	}
 	data := peekWords(pid, uintptr(addr), int64(limit)+1, true)
-	return previewString(strings.TrimSuffix(string(data), "\x00"), limit)
+	return stringPreview(data, limit)
+}
+
+func stringPreview(data []byte, limit int) string {
+	if len(data) == 0 {
+		return ""
+	}
+	if data[len(data)-1] == 0 {
+		return string(data[:len(data)-1])
+	}
+	return string(data[:min(len(data), limit)]) + "..."
 }
 
 const previewSize = 16
@@ -973,6 +984,32 @@ func decodeBuffer(pid int, c *call, result int64, dump bool, previewBytes int) (
 		preview += "..."
 	}
 	return preview, ""
+}
+
+func readSocketCall(pid int, c *call, limit int) string {
+	var op string
+	switch uint32(c.args[0]) {
+	case 2:
+		op = "bind"
+	case 3:
+		op = "connect"
+	default:
+		return ""
+	}
+
+	// socketcall passes fd, sockaddr and addrlen as three native unsigned longs.
+	data := peekWords(pid, uintptr(c.args[1]), int64(3*wordSize), false)
+	if len(data) != int(3*wordSize) {
+		return ""
+	}
+	fd := wordValue(data[:wordSize])
+	ptr := wordValue(data[wordSize : 2*wordSize])
+	size := uint32(wordValue(data[2*wordSize:]))
+	addr := readSocketAddress(pid, ptr, size, limit)
+	if addr == "" {
+		return ""
+	}
+	return fmt.Sprintf("%s(%#x, %q, %#x)", op, fd, addr, size)
 }
 
 func readSocketAddress(pid int, ptr uint64, size uint32, limit int) string {
@@ -1277,6 +1314,10 @@ func argValues(name string, c *call, raw bool) []string {
 		if spec, ok := bufferArgs[name]; ok && spec.buf == i && c.buf != "" {
 			args[i] = c.buf
 		}
+	}
+
+	if c.socketCall != "" {
+		args[1] = c.socketCall
 	}
 
 	if i, ok := argvArgs[name]; ok && c.argv != nil {
