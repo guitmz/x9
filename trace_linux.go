@@ -6,17 +6,16 @@ package main
 
 import (
 	"bytes"
+	_ "embed"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"os"
 	"os/exec"
 	"os/signal"
 	"runtime"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -85,12 +84,10 @@ func trace(args []string, opts options) (int, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	opts.filterSet = parseFilter(opts.filter)
-	known := slices.Collect(maps.Values(syscallNames))
-	for name := range opts.filterSet {
-		if !slices.Contains(known, name) {
-			return 1, fmt.Errorf("unknown syscall %q in filter", name)
-		}
+	var err error
+	opts.filterSet, err = parseFilter(opts.filter)
+	if err != nil {
+		return 1, err
 	}
 
 	pid := opts.pid
@@ -544,7 +541,7 @@ func statusValue(pid int, key string) (int, bool) {
 		return 0, false
 	}
 
-	for _, line := range strings.Split(string(data), "\n") {
+	for line := range strings.SplitSeq(string(data), "\n") {
 		value, ok := strings.CutPrefix(line, key+":")
 		if !ok {
 			continue
@@ -698,17 +695,45 @@ func (o options) palette() palette {
 	}
 }
 
-// nil set = show everything
-func parseFilter(filter string) map[string]bool {
+//go:embed categories.json
+var categoryData []byte
+
+func parseFilter(filter string) (map[string]bool, error) {
 	if filter == "" {
-		return nil
+		return nil, nil
+	}
+
+	var categories map[string][]string
+	if strings.Contains(filter, "%") {
+		if err := json.Unmarshal(categoryData, &categories); err != nil {
+			return nil, fmt.Errorf("read syscall categories: %w", err)
+		}
+	}
+
+	known := make(map[string]bool, len(syscallNames))
+	for _, name := range syscallNames {
+		known[name] = true
 	}
 
 	set := map[string]bool{}
-	for _, item := range strings.Split(strings.TrimPrefix(filter, "trace="), ",") {
-		set[item] = true
+	for item := range strings.SplitSeq(strings.TrimPrefix(filter, "trace="), ",") {
+		if category, ok := strings.CutPrefix(item, "%"); ok {
+			names, ok := categories[category]
+			if !ok {
+				return nil, fmt.Errorf("unknown syscall category %q", item)
+			}
+			for _, name := range names {
+				if known[name] {
+					set[name] = true
+				}
+			}
+		} else if known[item] {
+			set[item] = true
+		} else {
+			return nil, fmt.Errorf("unknown syscall %q in filter", item)
+		}
 	}
-	return set
+	return set, nil
 }
 
 func matchFilter(set map[string]bool, name string) bool {
@@ -886,7 +911,7 @@ func readStrings(pid int, addr uint64, limit int) []string {
 	}
 
 	list := make([]string, 0, 8)
-	for i := 0; i < 64; i++ {
+	for i := range 64 {
 		word := peekWords(pid, uintptr(addr)+uintptr(i)*wordSize, int64(wordSize), false)
 		if len(word) != int(wordSize) {
 			if i == 0 {

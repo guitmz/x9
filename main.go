@@ -77,7 +77,7 @@ func main() {
 	flag.BoolVar(&opts.summary, "c", false, "show syscall counts and total time")
 	flag.BoolVar(&opts.json, "j", false, "print calls as JSON lines")
 	flag.BoolVar(&noColour, "no-color", false, "disable colour output")
-	flag.StringVar(&opts.filter, "e", "", "show named calls such as trace=openat,close")
+	flag.StringVar(&opts.filter, "e", "", "filter calls by name or category, e.g. trace=%network,close")
 	flag.StringVar(&output, "o", "", "write trace to a file")
 	flag.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: x9 [options] -- command [args...]")

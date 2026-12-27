@@ -485,6 +485,19 @@ func TestRawError(t *testing.T) {
 	}
 }
 
+func TestCategoryFilter(t *testing.T) {
+	set, err := parseFilter("trace=%file,%process,brk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !set["openat"] || !set["execve"] || !set["brk"] || set["connect"] {
+		t.Fatal("expected file and process calls plus brk")
+	}
+	if _, err := parseFilter("trace=%network,%typo"); err == nil {
+		t.Fatal("accepted unknown category")
+	}
+}
+
 func TestReportCallFilters(t *testing.T) {
 	c := &call{number: 9999}
 	now := time.Now()

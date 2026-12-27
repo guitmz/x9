@@ -145,7 +145,7 @@ func TestTraceQuietByDefault(t *testing.T) {
 	}
 
 	wrote := false
-	for _, line := range strings.Split(output.String(), "\n") {
+	for line := range strings.SplitSeq(output.String(), "\n") {
 		if line == "hi" {
 			t.Fatalf("tracee print reached the trace %q", output.String())
 		}
@@ -410,15 +410,13 @@ func TestTraceeThreadHelper(t *testing.T) {
 
 	var wg sync.WaitGroup
 	for range 2 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			// blocking read = own OS thread
 			var buf [1]byte
 			_, _ = syscall.Read(fds[0], buf[:])
 			// fresh call so attach names this thread
 			_ = syscall.Getpid()
-		}()
+		})
 	}
 
 	time.Sleep(3 * time.Second)
@@ -480,7 +478,7 @@ func TestTraceAttachThreads(t *testing.T) {
 	}
 
 	tids := map[int]bool{}
-	for _, line := range strings.Split(strings.TrimSuffix(output.String(), "\n"), "\n") {
+	for line := range strings.SplitSeq(strings.TrimSuffix(output.String(), "\n"), "\n") {
 		if line == "" {
 			continue
 		}
@@ -608,7 +606,7 @@ func TestTraceJSONLines(t *testing.T) {
 	}
 
 	openat := false
-	for _, line := range strings.Split(strings.TrimSuffix(output.String(), "\n"), "\n") {
+	for line := range strings.SplitSeq(strings.TrimSuffix(output.String(), "\n"), "\n") {
 		if !json.Valid([]byte(line)) {
 			t.Fatalf("invalid JSON line %q", line)
 		}

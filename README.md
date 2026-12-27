@@ -14,6 +14,8 @@ Get it from the GitHub release, via `go install github.com/guitmz/x9@latest` or 
 
 The generated tables are checked in, so `go build .` is enough. To regenerate the amd64 table, run `go run ./gen -arch amd64 -fetch`. Use `go generate ./...` for all architectures. The generator downloads missing JSON files and reuses the ones in `gen/`.
 
+x9 embeds [categories.json](categories.json) at build time. To refresh it from a neighbouring syscall.sh checkout, run `cp ../syscall.sh/static/categories.json .` and rebuild.
+
 ## Usage
 
 ```
@@ -27,7 +29,7 @@ usage: x9 [options] -- command [args...]
   -Z	show failed calls
   -c	show syscall counts and total time
   -e string
-    	show named calls such as trace=openat,close
+    	filter calls by name or category, e.g. trace=%network,close
   -f	follow child processes
   -j	print calls as JSON lines
   -m	print one argument per line
@@ -53,11 +55,14 @@ Text goes to stderr, JSON lines (`-j`) to stdout. Use `-o` to write either to a 
 
 ```sh
 x9 -T --min-duration 10ms -- sleep 1
+x9 -e trace=%network,close -- curl example.com
 x9 -s 64 -e trace=openat,read -- cat /etc/hostname
 x9 -j -T -Z -- cat /missing > failures.jsonl
 ```
 
 `-T` shows how long each call took (`duration_ns` in JSON). The first example skips calls under 10 ms. The same filter works with `-c` if you only want those calls in the summary.
+
+You can mix `%file`, `%network`, `%process` and `%memory` with syscall names. The curl example includes every `close`, even on regular files. To see `read` and `write` on sockets, add them explicitly or include `%file`.
 
 See [x9(1)](x9.1) for preview limits, hex dumps and the full list of options. Run `man -l ./x9.1` from the project directory.
 
