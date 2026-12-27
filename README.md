@@ -24,6 +24,7 @@ usage: x9 [options] -- command [args...]
   -F	forward traced process stdio to the terminal
   -N	prefix calls with the syscall number
   -R	show raw hex values
+  -S	show signal delivery by thread
   -T	show elapsed time per syscall
   -V	print version and exit
   -Z	show failed calls
@@ -63,6 +64,8 @@ x9 -j -T -Z -- cat /missing > failures.jsonl
 `-T` shows how long each call took (`duration_ns` in JSON). The first example skips calls under 10 ms. The same filter works with `-c` if you only want those calls in the summary.
 
 You can mix `%file`, `%network`, `%process` and `%memory` with syscall names. The curl example includes every `close`, even on regular files. To see `read` and `write` on sockets, add them explicitly or include `%file`.
+
+`-S` shows which thread received a signal, for example `[1234] --- SIGUSR1 ---`. With `-j`, signal lines look like `{"tid":1234,"signal":"SIGUSR1","number":10}`. Syscall filters leave these lines alone. Summary mode omits them.
 
 For `connect` and `bind`, x9 prints addresses like `127.0.0.1:443`, `[::1]:80`, `/run/docker.sock` or `@bus` for an abstract Unix socket. Use `-R` to see the pointer.
 

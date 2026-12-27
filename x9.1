@@ -62,6 +62,15 @@ Show successful calls only, unless
 .B \-Z
 is also set.
 .TP
+.B \-S
+Report signal delivery with the receiving thread ID.
+Syscall filters do not apply to signals.
+With
+.BR \-j ,
+each delivery is a separate object with tid, signal and number fields.
+Group stops and internal ptrace events produce no signal records.
+Summary mode omits signals.
+.TP
 .B \-T
 Append each call's elapsed time in Go duration form, such as
 .BR <142.381ms> .

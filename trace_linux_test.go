@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"debug/elf"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -291,7 +292,7 @@ func TestTraceLaunchHold(t *testing.T) {
 
 	done := make(chan result, 1)
 	go func() {
-		code, err := trace([]string{"/bin/sh", "-c", command}, options{filter: "trace=kill", output: &output})
+		code, err := trace([]string{"/bin/sh", "-c", command}, options{signals: true, filter: "trace=kill", output: &output})
 		done <- result{code, err}
 	}()
 
@@ -327,9 +328,9 @@ func TestTraceLaunchHold(t *testing.T) {
 		}
 	}
 
-	// t is ptrace stop, T is plain group stop. Kill line must be out before we count the stop
+	// t is a ptrace stop, T is a group stop
 	stopped := func(state string) bool {
-		return (state == "T" || state == "t") && strings.Contains(output.String(), "kill(")
+		return (state == "T" || state == "t") && strings.Contains(output.String(), "SIGSTOP")
 	}
 	state := ""
 	for !stopped(state) {
@@ -337,7 +338,7 @@ func TestTraceLaunchHold(t *testing.T) {
 		state = procState(pid)
 		if !stopped(state) {
 			if time.Now().After(deadline) {
-				t.Skipf("tracee did not enter a group stop, last state %q", state)
+				t.Fatalf("missing SIGSTOP delivery or group stop, state %q, trace %q", state, output.String())
 			}
 			time.Sleep(5 * time.Millisecond)
 		}
@@ -365,6 +366,10 @@ func TestTraceLaunchHold(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("trace did not return after SIGCONT")
+	}
+	stop := fmt.Sprintf("[%d] --- SIGSTOP ---", pid)
+	if got := output.String(); strings.Count(got, stop) != 1 {
+		t.Fatalf("expected one signal delivery for the group stop: %q", got)
 	}
 }
 

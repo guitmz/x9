@@ -173,7 +173,7 @@ func trace(args []string, opts options) (int, error) {
 		tasks[pid] = &task{launch: true}
 
 		// registers hold the launcher argv, so report the typed command
-		if number := syscallNumberOf("execve"); number != 0 {
+		if number := syscallNumberOf("execve"); number != unknownSyscall {
 			argv := args
 			if opts.preview > 0 && !opts.raw && !opts.summary {
 				argv = make([]string, len(args))
@@ -420,8 +420,16 @@ loop:
 				}
 			}
 		default:
-			// group stop signals pass through here
 			sig = int(status.StopSignal())
+			if opts.signals && !opts.summary && !t.launch {
+				if err := reportSignal(opts, tid, status.StopSignal(), start); err != nil {
+					// plain detach would swallow the pending signal
+					if ptraceCommand(syscall.PTRACE_DETACH, uintptr(tid), uintptr(sig)) == nil {
+						t.stopped = false
+					}
+					return 1, err
+				}
+			}
 		}
 		if !t.dying {
 			if err := syscall.PtraceSyscall(tid, sig); err != nil && !errors.Is(err, syscall.ESRCH) {
@@ -645,6 +653,27 @@ func threadIDs(tgid int) ([]int, error) {
 		}
 	}
 	return tids, nil
+}
+
+func reportSignal(opts options, tid int, sig syscall.Signal, start time.Time) error {
+	name := signalNames[sig]
+	if name == "" {
+		name = sig.String()
+	}
+	if opts.json {
+		return json.NewEncoder(opts.output).Encode(struct {
+			TID    int            `json:"tid"`
+			Signal string         `json:"signal"`
+			Number syscall.Signal `json:"number"`
+		}{tid, name, sig})
+	}
+
+	prefix := ""
+	if opts.relative {
+		prefix = time.Since(start).String() + " "
+	}
+	_, err := fmt.Fprintf(opts.output, "%s[%d] --- %s ---\n", prefix, tid, name)
+	return err
 }
 
 func reportCall(opts options, tid int, c *call, result int64, failed bool, counts map[string]totals, start time.Time) error {
@@ -1032,17 +1061,13 @@ func readStrings(pid int, addr uint64, limit int) []string {
 		return []string{}
 	}
 
-	list := make([]string, 0, 8)
-	for i := range 64 {
+	return readArgv(func(i int) (uint64, bool) {
 		word := peekWords(pid, uintptr(addr)+uintptr(i)*wordSize, int64(wordSize), false)
 		if len(word) != int(wordSize) {
-			if i == 0 {
-				return nil
-			}
-			return append(list, "...")
+			return 0, false
 		}
 		return wordValue(word), true
-	}, func(ptr uint64) string { return readString(pid, ptr) })
+	}, func(ptr uint64) string { return readString(pid, ptr, limit) })
 }
 
 func readArgv(pointer func(int) (uint64, bool), value func(uint64) string) []string {
@@ -1055,11 +1080,10 @@ func readArgv(pointer func(int) (uint64, bool), value func(uint64) string) []str
 		if ok && ptr == 0 {
 			return list
 		}
-		list = append(list, readString(pid, ptr, limit))
-	}
-	// a NULL after exactly 64 arguments means the list is complete
-	if word := peekWords(pid, uintptr(addr)+64*wordSize, int64(wordSize), false); len(word) == int(wordSize) && wordValue(word) == 0 {
-		return list
+		if !ok || i == 64 {
+			return append(list, "...")
+		}
+		list = append(list, value(ptr))
 	}
 }
 

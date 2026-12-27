@@ -23,6 +23,7 @@ type options struct {
 	multiline   bool
 	numbers     bool
 	relative    bool
+	signals     bool
 	timing      bool
 	minDuration time.Duration
 	preview     int
@@ -64,6 +65,7 @@ func main() {
 	flag.BoolVar(&opts.multiline, "m", false, "print one argument per line")
 	flag.BoolVar(&opts.numbers, "N", false, "prefix calls with the syscall number")
 	flag.BoolVar(&opts.relative, "r", false, "prefix calls with time since start")
+	flag.BoolVar(&opts.signals, "S", false, "show signal delivery by thread")
 	flag.BoolVar(&opts.timing, "T", false, "show elapsed time per syscall")
 	flag.DurationVar(&opts.minDuration, "min-duration", 0, "hide calls shorter than this duration")
 	flag.Func("s", "limit string and buffer previews to `bytes` (1-65536)", func(value string) error {
