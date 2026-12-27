@@ -207,7 +207,6 @@ func TestTraceInitialExec(t *testing.T) {
 		t.Fatalf("unexpected initial exec in trace %q, want %q", line, want)
 	}
 
-	// raw, launch stop captured nothing
 	output.Reset()
 	code, err = trace([]string{"/bin/true"}, options{
 		filter: "trace=execve",
@@ -227,7 +226,6 @@ func TestTraceInitialExec(t *testing.T) {
 	}
 }
 
-// dies mid syscall, result reported as ?
 func TestTraceUnfinishedExit(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -254,7 +252,6 @@ func TestTraceUnfinishedExit(t *testing.T) {
 		})
 	}
 
-	// unfinished JSON, null result no error
 	var output bytes.Buffer
 	code, err := trace([]string{"/bin/sh", "-c", "exit 7"}, options{filter: "trace=exit_group", json: true, output: &output})
 	skipIfPtraceDenied(t, err)
@@ -336,7 +333,6 @@ func TestTraceArgvFullCap(t *testing.T) {
 	}
 }
 
-// vanished pid, clear error not an empty trace
 func TestTraceAttachDeadPID(t *testing.T) {
 	cmd := exec.Command("/bin/true")
 	if err := cmd.Run(); err != nil {
@@ -363,7 +359,7 @@ func TestTraceAttach(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start tracee: %v", err)
 	}
-	defer func() { _ = cmd.Wait() }()
+	defer cmd.Wait()
 
 	var output bytes.Buffer
 	code, err := trace(nil, options{pid: cmd.Process.Pid, output: &output})
@@ -444,9 +440,8 @@ func TestTraceAttachThreads(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start tracee: %v", err)
 	}
-	defer func() { _ = cmd.Wait() }()
+	defer cmd.Wait()
 
-	// wait for two real threads
 	pid := cmd.Process.Pid
 	deadline := time.Now().Add(2 * time.Second)
 	for blockedReaders(pid) < 2 {
@@ -484,7 +479,7 @@ func TestTraceAttachThreads(t *testing.T) {
 
 func TestFormatCallArgv(t *testing.T) {
 	c := &call{number: 322, args: [6]uint64{1, 2, 0xdead}, paths: map[int]string{1: "/bin/true"}, argv: []string{"/bin/true", "--", "flag"}}
-	got := formatCall(42, c, 0, false, false)
+	got := formatCall(palette{}, 42, c, 0, false, options{})
 	want := `execveat(dfd=0x1, filename="/bin/true", argv=["/bin/true", "--", "flag"], envp=0x0, flags=0x0) = 0`
 	if got != want {
 		t.Fatalf("got %q, want %q", got, want)
@@ -493,7 +488,7 @@ func TestFormatCallArgv(t *testing.T) {
 
 func TestFormatCall(t *testing.T) {
 	c := &call{number: 257, args: [6]uint64{1, 2}, paths: map[int]string{1: "/missing"}}
-	got := formatCall(42, c, -2, true, true)
+	got := formatCall(palette{}, 42, c, -2, true, options{follow: true})
 	if !strings.HasPrefix(got, "[42] openat(dfd=0x1, filename=\"/missing\",") || !strings.HasSuffix(got, "= -2 ENOENT (no such file or directory)") {
 		t.Fatalf("unexpected output %q", got)
 	}
@@ -501,14 +496,14 @@ func TestFormatCall(t *testing.T) {
 
 func TestFormatCallArgvFallback(t *testing.T) {
 	unreadable := &call{number: 59, args: [6]uint64{0xdead, 0xdead}, paths: map[int]string{}}
-	got := formatCall(42, unreadable, -14, true, false)
+	got := formatCall(palette{}, 42, unreadable, -14, true, options{})
 	want := `execve(filename=0xdead, argv=0xdead, envp=0x0) = -14 EFAULT (bad address)`
 	if got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 
 	empty := &call{number: 59, args: [6]uint64{0xdead}, paths: map[int]string{}, argv: []string{}}
-	if got := formatCall(42, empty, 0, false, false); !strings.Contains(got, "execve(filename=0xdead, argv=[],") {
+	if got := formatCall(palette{}, 42, empty, 0, false, options{}); !strings.Contains(got, "execve(filename=0xdead, argv=[],") {
 		t.Fatalf("null argv not rendered as empty list %q", got)
 	}
 }
@@ -516,7 +511,7 @@ func TestFormatCallArgvFallback(t *testing.T) {
 func TestFormatCallPalette(t *testing.T) {
 	c := &call{number: 257, args: [6]uint64{1, 2}, paths: map[int]string{1: "/missing"}}
 	p := palette{dim: "<dim>", args: [3]string{"<a0>", "<a1>", "<a2>"}, ok: "<ok>", err: "<err>"}
-	got := formatCallWith(p, 42, c, -2, true, true, false, false)
+	got := formatCall(p, 42, c, -2, true, options{follow: true})
 	want := `<dim>[42]` + reset + ` openat` + `<dim>(` + reset +
 		`<dim>dfd=` + reset + `<a0>0x1` + reset + `<dim>, ` + reset +
 		`<dim>filename=` + reset + `<a1>"/missing"` + reset + `<dim>, ` + reset +
@@ -527,7 +522,7 @@ func TestFormatCallPalette(t *testing.T) {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 
-	if success := formatCallWith(p, 42, &call{number: 257, args: [6]uint64{}}, 0, false, false, false, false); !strings.Contains(success, "= "+reset+"<ok>0"+reset) {
+	if success := formatCall(p, 42, &call{number: 257, args: [6]uint64{}}, 0, false, options{}); !strings.Contains(success, "= "+reset+"<ok>0"+reset) {
 		t.Fatalf("success not marked green %q", success)
 	}
 }
@@ -540,46 +535,45 @@ func TestFormatCallMultiline(t *testing.T) {
 		"  flags = O_RDONLY|O_CLOEXEC,\n" +
 		"  mode = 0x0\n" +
 		") = 3"
-	if got := formatCallWith(palette{}, 42, c, 3, false, false, false, true); got != want {
+	if got := formatCall(palette{}, 42, c, 3, false, options{multiline: true}); got != want {
 		t.Fatalf("multiline got %q, want %q", got, want)
 	}
 
 	single := `openat(dfd=AT_FDCWD, filename="/etc/ld.so.cache", flags=O_RDONLY|O_CLOEXEC, mode=0x0) = 3`
-	if got := formatCallWith(palette{}, 42, c, 3, false, false, false, false); got != single {
+	if got := formatCall(palette{}, 42, c, 3, false, options{}); got != single {
 		t.Fatalf("single line got %q, want %q", got, single)
 	}
 }
 
 func TestSymbolicArgs(t *testing.T) {
 	openat := &call{number: 257, args: [6]uint64{0xffffffffffffff9c, 0x1, syscall.O_RDONLY | syscall.O_CLOEXEC}}
-	got := formatCall(42, openat, 0, false, false)
+	got := formatCall(palette{}, 42, openat, 0, false, options{})
 	if !strings.Contains(got, "dfd=AT_FDCWD") || !strings.Contains(got, "flags=O_RDONLY|O_CLOEXEC") {
 		t.Fatalf("missing symbolic values %q", got)
 	}
 
 	// dirfd is an int, upper half may be zero
 	short := &call{number: 257, args: [6]uint64{0xffffff9c, 0x1, syscall.O_RDONLY}}
-	if got := formatCall(42, short, 0, false, false); !strings.Contains(got, "dfd=AT_FDCWD") {
+	if got := formatCall(palette{}, 42, short, 0, false, options{}); !strings.Contains(got, "dfd=AT_FDCWD") {
 		t.Fatalf("32 bit dirfd not symbolic %q", got)
 	}
 
 	unknown := &call{number: 257, args: [6]uint64{0, 0x1, 0x80000000}}
-	if got := formatCall(42, unknown, 0, false, false); !strings.Contains(got, "flags=0x80000000") {
+	if got := formatCall(palette{}, 42, unknown, 0, false, options{}); !strings.Contains(got, "flags=0x80000000") {
 		t.Fatalf("unknown flags not left raw %q", got)
 	}
 
-	// tables must not leak into other calls
 	reader := &call{number: 0, args: [6]uint64{0xffffffffffffff9c}}
-	if got := formatCall(42, reader, -9, true, false); !strings.Contains(got, "read(fd=0xffffffffffffff9c,") {
+	if got := formatCall(palette{}, 42, reader, -9, true, options{}); !strings.Contains(got, "read(fd=0xffffffffffffff9c,") {
 		t.Fatalf("unexpected read rendering %q", got)
 	}
 
-	if got := formatCall(42, &call{number: 999, args: [6]uint64{1}}, 0, false, false); got != "syscall_999(0x1, 0x0, 0x0, 0x0, 0x0, 0x0) = 0" {
+	if got := formatCall(palette{}, 42, &call{number: 999, args: [6]uint64{1}}, 0, false, options{}); got != "syscall_999(0x1, 0x0, 0x0, 0x0, 0x0, 0x0) = 0" {
 		t.Fatalf("unknown syscall shape changed %q", got)
 	}
 
 	rename := &call{number: 264, args: [6]uint64{0xffffff9c, 0xdead, 0xffffff9c, 0xbeef}, paths: map[int]string{1: "/old", 3: "/new"}}
-	if got := formatCall(42, rename, 0, false, false); !strings.Contains(got, `olddfd=AT_FDCWD, oldname="/old", newdfd=AT_FDCWD, newname="/new"`) {
+	if got := formatCall(palette{}, 42, rename, 0, false, options{}); !strings.Contains(got, `olddfd=AT_FDCWD, oldname="/old", newdfd=AT_FDCWD, newname="/new"`) {
 		t.Fatalf("renameat values not symbolic %q", got)
 	}
 }
@@ -723,7 +717,7 @@ func TestFlagDecoders(t *testing.T) {
 func TestFormatCallBuffer(t *testing.T) {
 	c := &call{number: syscall.SYS_WRITE, args: [6]uint64{1, 0xdead, 3}, buf: `"hi\n"`}
 	want := `write(fd=0x1, buf="hi\n", count=0x3) = 3`
-	if got := formatCall(42, c, 3, false, false); got != want {
+	if got := formatCall(palette{}, 42, c, 3, false, options{}); got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 
@@ -749,9 +743,4 @@ func TestArchMatches(t *testing.T) {
 	if arch, ok := archMatches(info); ok || arch != 0x40000003 {
 		t.Fatalf("i386 arch accepted as %#x, %v", arch, ok)
 	}
-}
-
-// plain single line formatCall
-func formatCall(pid int, c *call, result int64, failed, showPID bool) string {
-	return formatCallWith(palette{}, pid, c, result, failed, showPID, false, false)
 }

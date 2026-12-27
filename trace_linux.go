@@ -51,7 +51,6 @@ type totals struct {
 	duration      time.Duration
 }
 
-// hidden child. Stop ourselves, then exec the resolved path
 func launch(path string, args []string) {
 	if err := syscall.Kill(os.Getpid(), syscall.SIGSTOP); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -73,7 +72,6 @@ const (
 	ptraceEventStop      = 0x80
 )
 
-// ptrace request with addr 0, flags in data
 func ptraceCommand(request, pid, data uintptr) error {
 	_, _, errno := syscall.Syscall6(syscall.SYS_PTRACE, request, pid, 0, data, 0, 0)
 	if errno != 0 {
@@ -108,7 +106,6 @@ func trace(args []string, opts options) (int, error) {
 			return 1, err
 		}
 		cmd = exec.Command(self, append([]string{"__launch", path}, args...)...)
-		// keep tracee prints out of the trace
 		if opts.forward {
 			cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 			// keep tracee prints off the stdout JSON stream
@@ -249,7 +246,6 @@ func trace(args []string, opts options) (int, error) {
 			}
 		}
 
-		// vanished pid, say so instead of tracing nothing
 		if len(seized) == 0 {
 			return 1, fmt.Errorf("attach to %d: no such process", pid)
 		}
@@ -610,7 +606,7 @@ func reportCall(opts options, tid int, c *call, result int64, failed bool, count
 		prefix += p.wrap(p.dim, time.Since(start).String()) + " "
 	}
 
-	line := prefix + formatCallWith(p, tid, c, result, failed, opts.follow, opts.raw, opts.multiline)
+	line := prefix + formatCall(p, tid, c, result, failed, opts)
 	if c.dump != "" {
 		line += "\n" + colourDump(p, c.dump)
 	}
@@ -774,7 +770,6 @@ func readString(pid int, addr uint64) string {
 
 const previewSize = 16
 
-// buffer spec, preview length, truncated?
 func previewCount(c *call, result, limit int64) (bufferSpec, int64, bool) {
 	name := syscallName(c.number)
 	spec, ok := bufferArgs[name]
@@ -980,15 +975,15 @@ func (p palette) argStyle(i int) string {
 	return p.args[i%len(p.args)]
 }
 
-func formatCallWith(p palette, pid int, c *call, result int64, failed, showPID, raw, multiline bool) string {
+func formatCall(p palette, pid int, c *call, result int64, failed bool, opts options) string {
 	name := syscallName(c.number)
 	names := argNames[c.number]
-	args := argValues(name, c, raw)
+	args := argValues(name, c, opts.raw)
 	for i := range args {
 		value := p.wrap(p.argStyle(i), args[i])
 		if names[i] != "" {
 			label := names[i] + "="
-			if multiline {
+			if opts.multiline {
 				label = names[i] + " = "
 			}
 			value = p.wrap(p.dim, label) + value
@@ -999,7 +994,7 @@ func formatCallWith(p palette, pid int, c *call, result int64, failed, showPID, 
 	open := p.wrap(p.dim, "(")
 	join := p.wrap(p.dim, ", ")
 	close := p.wrap(p.dim, ")")
-	if multiline {
+	if opts.multiline {
 		open += "\n  "
 		join = p.wrap(p.dim, ",") + "\n  "
 		close = "\n" + close
@@ -1010,26 +1005,25 @@ func formatCallWith(p palette, pid int, c *call, result int64, failed, showPID, 
 		line += p.wrap(p.dim, "?")
 	} else {
 		text := fmt.Sprintf("%d", result)
-		if c.resultFD != "" && !raw {
+		if c.resultFD != "" && !opts.raw {
 			text += " -> " + strconv.Quote(c.resultFD)
 		}
 
 		style := p.ok
 		if failed {
 			style = p.err
-			if !raw && result < 0 && result >= -4095 {
+			if !opts.raw && result < 0 && result >= -4095 {
 				text += " " + errnoText(syscall.Errno(-result))
 			}
 		}
 		line += p.wrap(style, text)
 	}
-	if showPID {
+	if opts.follow {
 		line = p.wrap(p.dim, fmt.Sprintf("[%d]", pid)) + " " + line
 	}
 	return line
 }
 
-// args rendered once for text and JSON
 func argValues(name string, c *call, raw bool) []string {
 	n := len(c.args)
 	if names, ok := argNames[c.number]; ok {

@@ -40,7 +40,6 @@ func init() {
 }
 
 func main() {
-	// child stops itself so we can seize it before exec
 	if len(os.Args) > 2 && os.Args[1] == "__launch" {
 		launch(os.Args[2], os.Args[3:])
 	}
@@ -92,7 +91,10 @@ func main() {
 		os.Exit(2)
 	}
 
-	opts.output = defaultOutput(opts.json)
+	opts.output = os.Stderr
+	if opts.json {
+		opts.output = os.Stdout
+	}
 	if output != "" {
 		file, err := os.Create(output)
 		if err != nil {
@@ -102,7 +104,6 @@ func main() {
 		opts.output = file
 	}
 
-	// no escapes in JSON lines
 	opts.colour = !noColour && !opts.json && colourEnabled(opts.output)
 	code, err := trace(args, opts)
 	if err != nil {
@@ -117,14 +118,6 @@ func main() {
 		}
 	}
 	os.Exit(code)
-}
-
-// json goes to stdout, it pipes clean
-func defaultOutput(asJSON bool) io.Writer {
-	if asJSON {
-		return os.Stdout
-	}
-	return os.Stderr
 }
 
 func colourEnabled(w io.Writer) bool {

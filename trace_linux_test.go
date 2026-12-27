@@ -27,7 +27,6 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// skip when ptrace is denied
 func skipIfPtraceDenied(t *testing.T, err error) {
 	if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
 		t.Skip("ptrace is unavailable")
@@ -62,7 +61,6 @@ func TestAuditArchs(t *testing.T) {
 	}
 }
 
-// task listing + vanished group fallback
 func TestThreadIDs(t *testing.T) {
 	tids, err := threadIDs(threadGroup(os.Getpid()))
 	if err != nil {
@@ -73,7 +71,6 @@ func TestThreadIDs(t *testing.T) {
 		t.Fatalf("thread list %v misses the current pid", tids)
 	}
 
-	// missing task dir, keep the initial pid
 	if tids, err := threadIDs(-1); tids != nil || err != nil {
 		t.Fatalf("missing task dir got %v, %v, want nil and nil", tids, err)
 	}
@@ -146,7 +143,7 @@ func TestTraceeExecHelper(t *testing.T) {
 	if err := syscall.Pipe2(fds[:], syscall.O_CLOEXEC); err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = syscall.Close(fds[1]) }()
+	defer syscall.Close(fds[1])
 
 	var buf [1]byte
 	_, _ = syscall.Read(fds[0], buf[:])
@@ -174,7 +171,6 @@ func TestTraceWorkerExec(t *testing.T) {
 	}
 }
 
-// mutex guarded buffer
 type lockedBuffer struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
@@ -198,7 +194,6 @@ func (b *lockedBuffer) String() string {
 	return b.buf.String()
 }
 
-// state letter from /proc/pid/stat
 func procState(pid int) string {
 	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
 	if err != nil {
@@ -469,7 +464,6 @@ func TestSyntheticArgValues(t *testing.T) {
 		t.Fatalf("synthetic raw values got %q, want %q", got, want)
 	}
 
-	// JSON carries the same placeholders through argValues
 	call := jsonCallFor(1, c, 0, false, false)
 	for i, arg := range call.Args[2:] {
 		if arg.Value != "?" {
@@ -480,7 +474,7 @@ func TestSyntheticArgValues(t *testing.T) {
 
 func TestRawError(t *testing.T) {
 	c := &call{number: 9999, args: [6]uint64{1, 2}}
-	got := formatCallWith(palette{}, 1, c, -2, true, false, true, false)
+	got := formatCall(palette{}, 1, c, -2, true, options{raw: true})
 	want := "syscall_9999(0x1, 0x2, 0x0, 0x0, 0x0, 0x0) = -2"
 	if got != want {
 		t.Fatalf("got %q, want %q", got, want)
@@ -518,7 +512,6 @@ func TestReportCallFilters(t *testing.T) {
 	if run(options{failed: true}, false) != "" {
 		t.Fatal("passing call kept by -Z")
 	}
-	// -Z wins when both filters are given
 	if run(options{failed: true, passing: true}, true) == "" {
 		t.Fatal("failed call filtered by -Z with -z")
 	}
@@ -527,7 +520,6 @@ func TestReportCallFilters(t *testing.T) {
 		t.Fatal("passing call kept with -Z and -z")
 	}
 
-	// filtered calls stay out of the counts too
 	counts := map[string]totals{}
 	var out bytes.Buffer
 	if err := reportCall(options{passing: true, summary: true, output: &out}, 1, c, 0, true, counts, now); err != nil {
@@ -568,30 +560,32 @@ func TestReportCallPrefixes(t *testing.T) {
 
 func TestPreviewCount(t *testing.T) {
 	read := &call{number: syscallNumberOf("read"), args: [6]uint64{0, 0xdead, 100}}
+	rw := bufferSpec{buf: 1, count: 2}
 	for _, tc := range []struct {
 		name   string
 		c      *call
 		result int64
 		want   int64
 		marker bool
+		spec   bufferSpec
 	}{
-		{"read result zero", read, 0, 0, false},
-		{"read result negative", read, -1, 0, false},
-		{"read short", read, 8, 8, false},
-		{"read over cap", read, 100, previewSize, true},
-		{"write claim", &call{number: syscallNumberOf("write"), args: [6]uint64{1, 0xdead, 5}}, 5, 5, false},
-		{"write zero", &call{number: syscallNumberOf("write"), args: [6]uint64{1, 0xdead}}, 0, 0, false},
-		{"write over cap", &call{number: syscallNumberOf("write"), args: [6]uint64{1, 0xdead, 100}}, 100, previewSize, true},
-		{"write negative", &call{number: syscallNumberOf("write"), args: [6]uint64{1, 0xdead, ^uint64(0)}}, 0, 0, false},
-		{"not a buffer call", &call{number: syscallNumberOf("close")}, 0, 0, false},
+		{"read result zero", read, 0, 0, false, rw},
+		{"read result negative", read, -1, 0, false, rw},
+		{"read short", read, 8, 8, false, rw},
+		{"read over cap", read, 100, previewSize, true, rw},
+		{"write claim", &call{number: syscallNumberOf("write"), args: [6]uint64{1, 0xdead, 5}}, 5, 5, false, rw},
+		{"write zero", &call{number: syscallNumberOf("write"), args: [6]uint64{1, 0xdead}}, 0, 0, false, rw},
+		{"write over cap", &call{number: syscallNumberOf("write"), args: [6]uint64{1, 0xdead, 100}}, 100, previewSize, true, rw},
+		{"write negative", &call{number: syscallNumberOf("write"), args: [6]uint64{1, 0xdead, ^uint64(0)}}, 0, 0, false, rw},
+		{"not a buffer call", &call{number: syscallNumberOf("close")}, 0, 0, false, bufferSpec{}},
 	} {
 		spec, got, marker := previewCount(tc.c, tc.result, previewSize)
 		if got != tc.want || marker != tc.marker {
 			t.Fatalf("%s got %d, %v, want %d, %v", tc.name, got, marker, tc.want, tc.marker)
 		}
 
-		if want, ok := bufferArgs[syscallName(tc.c.number)]; ok && spec != want {
-			t.Fatalf("%s spec got %+v, want %+v", tc.name, spec, want)
+		if spec != tc.spec {
+			t.Fatalf("%s spec got %+v, want %+v", tc.name, spec, tc.spec)
 		}
 	}
 }

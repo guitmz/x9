@@ -45,26 +45,19 @@ usage: x9 [options] -- command [args...]
   -z	show passing calls
 ```
 
-The command runs quietly so its outputs stay out of the trace information and on launch the initial execve call that starts the command is reported first, with its path and argument list.
+By default, x9 suppresses the command’s output and writes the trace to stderr. The first call is the initial `execve`. Use `-F` to see the command’s output too.
 
-## Comparison
+To see which files `cat` opens and reads, run
 
-| Feature | x9 | strace | grace |
-| --- | --- | --- | --- |
-| Launch and attach | yes | yes | yes |
-| Follow children | yes | yes | yes |
-| Failed only filter | yes | yes | yes |
-| Kernel argument names | yes | no | yes |
-| Flag word decoding | yes | common flags | common flags |
-| Path and buffer previews | yes | yes | yes |
-| JSON lines | yes | no | no |
-| Summary with durations | yes | yes | yes |
-| Architectures beyond the host | yes | build per target | amd64 only |
-| Stack traces | no | yes | no |
-| Syscall tampering | no | yes | no |
-| File descriptor labels | yes | yes | yes |
-| Hexdump mode | yes | yes | yes |
-| Multiline layout | yes | no | yes |
+```sh
+x9 -e trace=openat,read -- cat /etc/hostname
+```
+
+To save failed calls as JSON lines, run
+
+```sh
+x9 -j -Z -- cat /missing > failures.jsonl
+```
 
 ## Acknowledgements
 
