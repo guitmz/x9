@@ -12,28 +12,21 @@ import (
 )
 
 type options struct {
-	pid         int
-	follow      bool
-	forward     bool
-	failed      bool
-	passing     bool
-	raw         bool
-	hexDump     bool
-	showFD      bool
-	multiline   bool
-	numbers     bool
-	relative    bool
-	signals     bool
-	timing      bool
-	minDuration time.Duration
-	preview     int
-	summary     bool
-	json        bool
-	filter      string
-	filterSet   map[string]bool
-	output      io.Writer
-	colour      bool
-	version     bool
+	pid                  int
+	follow, forward      bool
+	failed, passing      bool
+	raw, hexDump, showFD bool
+	multiline            bool
+	numbers, relative    bool
+	signals, timing      bool
+	minDuration          time.Duration
+	preview              int
+	summary, json        bool
+	filter               string
+	filterSet            map[string]bool
+	output               io.Writer
+	colour               bool
+	version              bool
 }
 
 var version = "dev"
@@ -50,9 +43,12 @@ func main() {
 		launch(os.Args[2], os.Args[3:])
 	}
 
-	var opts options
-	var output string
-	var noColour bool
+	var (
+		opts     options
+		output   string
+		noColour bool
+	)
+
 	flag.IntVar(&opts.pid, "p", 0, "attach to a process")
 	flag.BoolVar(&opts.version, "V", false, "print version and exit")
 	flag.BoolVar(&opts.follow, "f", false, "follow child processes")

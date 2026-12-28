@@ -27,26 +27,22 @@ import (
 )
 
 type call struct {
-	number     uint64
-	args       [6]uint64
-	quoted     map[int]string
-	fds        [6]string
-	resultFD   string
-	socketCall string
-	argv       []string
-	buf        string
-	dump       string
-	start      time.Time
-	elapsed    time.Duration
-	synthetic  bool
-	unfinished bool
+	number                uint64
+	args                  [6]uint64
+	quoted                map[int]string
+	fds                   [6]string
+	resultFD              string
+	socketCall            string
+	argv                  []string
+	buf, dump             string
+	start                 time.Time
+	elapsed               time.Duration
+	synthetic, unfinished bool
 }
 
 type task struct {
-	call    *call
-	stopped bool
-	dying   bool
-	launch  bool
+	call                   *call
+	stopped, dying, launch bool
 }
 
 type totals struct {
@@ -673,7 +669,6 @@ func reportCall(opts options, tid int, c *call, result int64, failed bool, count
 			total.failed++
 		}
 		total.duration += c.elapsed
-
 		counts[name] = total
 		return nil
 	}
@@ -733,12 +728,10 @@ func jsonCallFor(pid int, c *call, result int64, failed, raw bool) jsonCall {
 		if label == "" {
 			label = fmt.Sprintf("arg%d", i)
 		}
-
 		args[i] = jsonArg{Name: label, Value: value}
 	}
 
 	out := jsonCall{PID: pid, Syscall: name, Args: args, FDTarget: c.resultFD, HexDump: c.dump}
-	// unfinished, no result and no error
 	if !c.unfinished {
 		out.Result = &result
 		if failed && result < 0 && result >= -4095 {
@@ -752,7 +745,6 @@ func jsonCallFor(pid int, c *call, result int64, failed, raw bool) jsonCall {
 	return out
 }
 
-// escape codes, zero value means plain
 func (o options) palette() palette {
 	if !o.colour {
 		return palette{}
@@ -827,7 +819,7 @@ var processVMReadv = syscallNumberOf("process_vm_readv")
 // plain words, never a Go pointer into tracee memory
 type iovec struct{ base, len uintptr }
 
-// reads up to max bytes, stops at the first unreadable one, and stopAtNUL also stops after a NUL
+// peekWords returns the readable prefix, including the first NUL for strings.
 func peekWords(pid int, addr uintptr, max int64, stopAtNUL bool) []byte {
 	if max <= 0 {
 		return nil
@@ -1113,8 +1105,8 @@ var bufferArgs = map[string]bufferSpec{
 	"pwrite64":  {1, 2},
 }
 
-// auditArchs maps each supported Go architecture to the AUDIT_ARCH value in GET_SYSCALL_INFO
-// x32 programs share the amd64 audit value
+// auditArchs holds the PTRACE_GET_SYSCALL_INFO architecture IDs.
+// x32 and amd64 share an ID.
 var auditArchs = map[string]uint32{
 	"386":      0x40000003,
 	"amd64":    0xC000003E,
@@ -1304,7 +1296,6 @@ func percentOf(part, total time.Duration) string {
 	return fmt.Sprintf("%.1f", float64(part)/float64(total)*100)
 }
 
-// avg duration in whole µs
 func usecsPerCall(d time.Duration, count int) string {
 	if count <= 0 {
 		return "0"
