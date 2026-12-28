@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -24,6 +25,7 @@ type options struct {
 	summary, json        bool
 	filter               string
 	filterSet            map[string]bool
+	paths                map[string]bool
 	output               io.Writer
 	colour               bool
 	version              bool
@@ -50,6 +52,20 @@ func main() {
 	)
 
 	flag.IntVar(&opts.pid, "p", 0, "attach to a process")
+	flag.Func("P", "trace calls on `path` (repeatable)", func(path string) error {
+		if path == "" {
+			return fmt.Errorf("empty path")
+		}
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return err
+		}
+		if opts.paths == nil {
+			opts.paths = make(map[string]bool)
+		}
+		opts.paths[abs] = true
+		return nil
+	})
 	flag.BoolVar(&opts.version, "V", false, "print version and exit")
 	flag.BoolVar(&opts.follow, "f", false, "follow child processes")
 	flag.BoolVar(&opts.forward, "F", false, "forward traced process stdio to the terminal")
@@ -142,9 +158,4 @@ func defaultOutput(asJSON bool) *os.File {
 		return os.Stdout
 	}
 	return os.Stderr
-}
-
-func colourEnabled(file *os.File) bool {
-	info, err := file.Stat()
-	return err == nil && info.Mode()&os.ModeCharDevice != 0
 }

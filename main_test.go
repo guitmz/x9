@@ -15,12 +15,12 @@ func TestDefaultOutput(t *testing.T) {
 }
 
 func TestColourEnabled(t *testing.T) {
-	file, err := os.CreateTemp(t.TempDir(), "trace")
+	file, err := os.Open(os.DevNull)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = file.Close() }()
 	if colourEnabled(file) {
-		t.Fatal("regular file reported as a terminal")
+		t.Fatalf("%s reported as a terminal", os.DevNull)
 	}
 }

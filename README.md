@@ -23,6 +23,8 @@ usage: x9 [options] -- command [args...]
        x9 [options] -p pid
   -F	forward traced process stdio to the terminal
   -N	prefix calls with the syscall number
+  -P path
+    	trace calls on path (repeatable)
   -R	show raw hex values
   -S	show signal delivery by thread
   -T	show elapsed time per syscall
@@ -56,12 +58,17 @@ Text goes to stderr, JSON lines (`-j`) to stdout. Use `-o` to write either to a 
 
 ```sh
 x9 -T --min-duration 10ms -- sleep 1
+x9 -P /etc/hostname -c -j -- cat /etc/hostname
 x9 -e trace=%network,close -- curl example.com
 x9 -s 64 -e trace=openat,read -- cat /etc/hostname
 x9 -j -T -Z -- cat /missing > failures.jsonl
 ```
 
 `-T` shows how long each call took (`duration_ns` in JSON). The first example skips calls under 10 ms. The same filter works with `-c` if you only want those calls in the summary.
+
+`-P` matches an exact path or an open descriptor pointing to it. Repeat it for more paths. Both sides of a rename count. Relative arguments use the traced thread's working directory or the directory descriptor passed to the call. Matching is by name, so symlink aliases and directory contents need their own filters.
+
+`-c -j` writes one JSON object. `syscalls` maps each name to its `calls`, `errors` and `duration_ns`. `total` combines the same fields across matching calls.
 
 You can mix `%file`, `%network`, `%process` and `%memory` with syscall names. The curl example includes every `close`, even on regular files. To see `read` and `write` on sockets, add them explicitly or include `%file`.
 

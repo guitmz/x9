@@ -36,6 +36,14 @@ With
 and default output, the command's standard output is sent to standard error
 so standard output remains JSON.
 .TP
+.BI \-P " path"
+Match an exact pathname or a file descriptor pointing to it.
+Repeat for multiple paths. A rename matches either endpoint.
+Relative filter paths start at x9's working directory. Relative syscall
+arguments use the traced thread's working directory or directory descriptor.
+Paths are cleaned lexically, without following symlinks or walking directories.
+Matching depends on readable arguments and /proc entries.
+.TP
 .BI "\-e trace=" item[,item...]
 Trace the listed syscall names or categories.
 Unknown names and categories are errors.
@@ -120,9 +128,11 @@ Prefix calls with time since tracing started. Not available with
 .TP
 .B \-c
 Print syscall counts, error counts, total elapsed time, percentage, and
-microseconds per call instead of individual calls. The summary is a text
-table even when combined with
-.BR \-j .
+microseconds per call instead of individual calls. With
+.BR \-j ,
+write one JSON object with a syscalls map keyed by syscall name and a total
+object. Each entry contains calls, errors and duration_ns.
+Only matching calls contribute to the totals.
 .TP
 .B \-j
 Write one JSON object per line to standard output. Use
@@ -134,7 +144,7 @@ named arguments, and result. Failures include an error field.
 Write trace output to a file, replacing its previous contents.
 .TP
 .B \-no\-color
-Disable coloured text output.
+Disable colour even when the output is a terminal.
 .TP
 .B \-V
 Print the x9 version and exit.
@@ -168,6 +178,7 @@ if a signal killed it. Usage errors return 2. Tracing and output errors return 1
 .SH EXAMPLES
 .nf
 x9 \-e trace=openat,read \-\- cat /etc/hostname
+x9 \-P /etc/hostname \-c \-j \-\- cat /etc/hostname
 x9 \-T \-\-min\-duration 10ms \-\- sleep 1
 x9 \-p 1234 \-f \-j \-o trace.jsonl
 x9 \-F \-x \-s 64 \-\- cat /etc/hostname

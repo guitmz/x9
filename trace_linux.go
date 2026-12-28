@@ -6,6 +6,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	_ "embed"
 	"encoding/binary"
 	"encoding/hex"
@@ -17,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -46,8 +48,16 @@ type task struct {
 }
 
 type totals struct {
-	count, failed int
-	duration      time.Duration
+	Calls    int           `json:"calls"`
+	Errors   int           `json:"errors"`
+	Duration time.Duration `json:"duration_ns"`
+}
+
+func colourEnabled(file *os.File) bool {
+	var term syscall.Termios
+	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, file.Fd(), syscall.TCGETS, uintptr(unsafe.Pointer(&term)))
+	runtime.KeepAlive(file)
+	return errno == 0
 }
 
 func launch(path string, args []string) {
@@ -91,9 +101,10 @@ func trace(args []string, opts options) (int, error) {
 
 	pid := opts.pid
 	var cmd *exec.Cmd
+	var launchPath string
 	if pid == 0 {
 		// exec the resolved path, report the typed name
-		path, err := exec.LookPath(args[0])
+		launchPath, err = exec.LookPath(args[0])
 		if err != nil {
 			return 1, err
 		}
@@ -102,7 +113,7 @@ func trace(args []string, opts options) (int, error) {
 		if err != nil {
 			return 1, err
 		}
-		cmd = exec.Command(self, append([]string{"__launch", path}, args...)...)
+		cmd = exec.Command(self, append([]string{"__launch", launchPath}, args...)...)
 		if opts.forward {
 			cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 			// keep tracee prints off the stdout JSON stream
@@ -164,7 +175,8 @@ func trace(args []string, opts options) (int, error) {
 		tasks[pid] = &task{launch: true}
 
 		// registers hold the launcher argv, so report the typed command
-		if number := syscallNumberOf("execve"); number != unknownSyscall {
+		number := syscallNumberOf("execve")
+		if number != unknownSyscall && (opts.paths == nil || opts.paths[resolvePath(pid, atFDCWD, launchPath)]) {
 			argv := args
 			if opts.preview > 0 && !opts.raw && !opts.summary {
 				argv = make([]string, len(args))
@@ -356,19 +368,13 @@ loop:
 				}
 
 				name := syscallName(number)
+				if !c.capturePaths(tid, name, opts) {
+					t.call = nil
+					break
+				}
 				if !opts.raw && !opts.summary {
 					if opts.hexDump && (name == "write" || name == "pwrite64") {
 						c.buf, c.dump = decodeBuffer(tid, c, 0, true, opts.preview)
-					}
-
-					if opts.showFD {
-						for i, label := range argNames[number] {
-							switch label {
-							case "fd", "dfd", "epfd", "oldfd", "newfd", "olddfd", "newdfd", "from_dfd", "to_dfd", "mountdirfd",
-								"fd_in", "fd_out", "fdin", "fdout", "in_fd", "out_fd", "pidfd", "ufd", "group_fd", "fanotify_fd", "fs_fd", "ruleset_fd", "quotactl_fd":
-								c.fds[i] = fdTarget(tid, int32(c.args[i]))
-							}
-						}
 					}
 
 					switch name {
@@ -376,10 +382,6 @@ loop:
 						c.quoted[1] = readSocketAddress(tid, c.args[1], uint32(c.args[2]), opts.preview)
 					case "socketcall":
 						c.socketCall = readSocketCall(tid, c, opts.preview)
-					}
-
-					for _, i := range pathArgs[name] {
-						c.quoted[i] = readString(tid, c.args[i], opts.preview)
 					}
 
 					if i, ok := argvArgs[name]; ok {
@@ -434,16 +436,27 @@ loop:
 	if opts.summary {
 		var sum totals
 		for _, c := range counts {
-			sum.count += c.count
-			sum.failed += c.failed
-			sum.duration += c.duration
+			sum.Calls += c.Calls
+			sum.Errors += c.Errors
+			sum.Duration += c.Duration
+		}
+
+		if opts.json {
+			err := json.NewEncoder(opts.output).Encode(struct {
+				Syscalls map[string]totals `json:"syscalls"`
+				Total    totals            `json:"total"`
+			}{counts, sum})
+			if err != nil {
+				return 1, err
+			}
+			return rootCode, nil
 		}
 
 		rows := [][6]string{{"syscall", "calls", "errors", "time", "time %", "usecs/call"}}
 		addRow := func(name string, c totals) {
 			rows = append(rows, [6]string{
-				name, strconv.Itoa(c.count), strconv.Itoa(c.failed), c.duration.String(),
-				percentOf(c.duration, sum.duration), usecsPerCall(c.duration, c.count),
+				name, strconv.Itoa(c.Calls), strconv.Itoa(c.Errors), c.Duration.String(),
+				percentOf(c.Duration, sum.Duration), usecsPerCall(c.Duration, c.Calls),
 			})
 		}
 		for _, name := range slices.Sorted(maps.Keys(counts)) {
@@ -664,11 +677,11 @@ func reportCall(opts options, tid int, c *call, result int64, failed bool, count
 	}
 	if opts.summary {
 		total := counts[name]
-		total.count++
+		total.Calls++
 		if failed {
-			total.failed++
+			total.Errors++
 		}
-		total.duration += c.elapsed
+		total.Duration += c.elapsed
 		counts[name] = total
 		return nil
 	}
@@ -875,9 +888,7 @@ func readString(pid int, addr uint64, limit int) string {
 		return ""
 	}
 
-	if limit == 0 {
-		limit = 256
-	}
+	limit = cmp.Or(limit, 256)
 	data := peekWords(pid, uintptr(addr), int64(limit)+1, true)
 	return stringPreview(data, limit)
 }
@@ -886,7 +897,7 @@ func stringPreview(data []byte, limit int) string {
 	if len(data) == 0 {
 		return ""
 	}
-	if data[len(data)-1] == 0 {
+	if len(data) <= limit+1 && data[len(data)-1] == 0 {
 		return string(data[:len(data)-1])
 	}
 	return string(data[:min(len(data), limit)]) + "..."
@@ -1025,8 +1036,80 @@ func socketAddress(data []byte, limit int) string {
 	return netip.AddrPortFrom(addr, binary.BigEndian.Uint16(data[2:4])).String()
 }
 
+func resolvePath(tid int, dirfd int32, path string) string {
+	if filepath.IsAbs(path) {
+		return filepath.Clean(path)
+	}
+	var base string
+	if dirfd == atFDCWD {
+		base, _ = os.Readlink(fmt.Sprintf("/proc/%d/cwd", tid))
+	} else {
+		base = fdTarget(tid, dirfd)
+	}
+	if !filepath.IsAbs(base) {
+		return ""
+	}
+	return filepath.Join(base, path)
+}
+
+func (c *call) capturePaths(tid int, name string, opts options) bool {
+	decode := !opts.raw && !opts.summary
+	match := opts.paths == nil
+	if !decode && match {
+		return true
+	}
+
+	for _, i := range pathArgs[name] {
+		if opts.paths == nil {
+			c.quoted[i] = readString(tid, c.args[i], opts.preview)
+			continue
+		}
+		// -s limits display, not matching
+		if c.args[i] == 0 {
+			continue
+		}
+		data := peekWords(tid, uintptr(c.args[i]), syscall.PathMax, true)
+		if decode {
+			c.quoted[i] = stringPreview(data, cmp.Or(opts.preview, 256))
+		}
+		if len(data) == 0 || data[len(data)-1] != 0 {
+			continue
+		}
+		// symlink stores its first argument verbatim
+		if i == 0 && (name == "symlink" || name == "symlinkat") {
+			continue
+		}
+		dirfd := int32(atFDCWD)
+		if slices.Contains(dirfdArgs[name], i-1) {
+			dirfd = int32(c.args[i-1])
+		}
+		path := string(data[:len(data)-1])
+		if (path != "" || dirfd != atFDCWD) && opts.paths[resolvePath(tid, dirfd, path)] {
+			match = true
+		}
+	}
+
+	showFD := decode && opts.showFD
+	if !match || showFD {
+		for i, label := range argNames[c.number] {
+			switch label {
+			case "fd", "dfd", "epfd", "oldfd", "newfd", "olddfd", "newdfd", "from_dfd", "to_dfd", "mountdirfd",
+				"fd_in", "fd_out", "fdin", "fdout", "in_fd", "out_fd", "pidfd", "ufd", "group_fd", "fanotify_fd", "fs_fd", "ruleset_fd", "quotactl_fd":
+				target := fdTarget(tid, int32(c.args[i]))
+				if showFD {
+					c.fds[i] = target
+				}
+				if !slices.Contains(dirfdArgs[name], i) && opts.paths[target] {
+					match = true
+				}
+			}
+		}
+	}
+	return match
+}
+
 func fdTarget(pid int, fd int32) string {
-	if fd == -100 {
+	if fd == atFDCWD {
 		return "AT_FDCWD"
 	}
 
@@ -1092,7 +1175,11 @@ var pathArgs = map[string][]int{
 	"openat": {1}, "mkdirat": {1}, "mknodat": {1}, "fchownat": {1}, "newfstatat": {1}, "unlinkat": {1},
 	"renameat": {1, 3}, "linkat": {1, 3}, "symlinkat": {0, 2}, "readlinkat": {1}, "fchmodat": {1},
 	"faccessat": {1}, "utimensat": {1}, "fanotify_mark": {4}, "name_to_handle_at": {1}, "execveat": {1},
-	"statx": {1}, "openat2": {1},
+	"statx": {1}, "openat2": {1}, "renameat2": {1, 3}, "faccessat2": {1}, "fchmodat2": {1},
+	"symlink": {0, 1}, "mknod": {0}, "chroot": {0}, "truncate": {0}, "truncate64": {0}, "statfs": {0}, "statfs64": {0},
+	"utime": {0}, "utimes": {0}, "futimesat": {1}, "utimensat_time64": {1}, "inotify_add_watch": {1},
+	"getxattr": {0}, "setxattr": {0}, "listxattr": {0}, "removexattr": {0},
+	"lgetxattr": {0}, "lsetxattr": {0}, "llistxattr": {0}, "lremovexattr": {0},
 }
 
 type bufferSpec struct{ buf, count int }

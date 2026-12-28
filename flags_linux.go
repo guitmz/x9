@@ -67,7 +67,8 @@ var dirfdArgs = map[string][]int{
 	"openat": {0}, "fstatat64": {0}, "mkdirat": {0}, "mknodat": {0}, "fchownat": {0}, "newfstatat": {0}, "unlinkat": {0},
 	"renameat": {0, 2}, "linkat": {0, 2}, "symlinkat": {1}, "readlinkat": {0}, "fchmodat": {0},
 	"faccessat": {0}, "utimensat": {0}, "fanotify_mark": {3}, "name_to_handle_at": {0}, "execveat": {0},
-	"statx": {0}, "openat2": {0},
+	"statx": {0}, "openat2": {0}, "renameat2": {0, 2}, "faccessat2": {0}, "fchmodat2": {0},
+	"futimesat": {0}, "utimensat_time64": {0},
 }
 
 type bitName struct {

@@ -125,6 +125,27 @@ func TestTraceSummaryDuration(t *testing.T) {
 	}
 }
 
+func TestPathSummary(t *testing.T) {
+	dir := t.TempDir()
+	path := dir + "/selected"
+	if err := os.WriteFile(path, []byte("hello"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	output := traceOutput(t, []string{"/bin/sh", "-c", `cd "$1" && exec cat ./selected /dev/null`, "sh", dir}, options{
+		paths: map[string]bool{path: true}, filter: "trace=openat,close", summary: true, json: true,
+	}, 0)
+	var got struct {
+		Syscalls map[string]totals `json:"syscalls"`
+		Total    totals            `json:"total"`
+	}
+	if err := json.Unmarshal([]byte(output), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Syscalls["openat"].Calls != 1 || got.Syscalls["close"].Calls != 1 || got.Total.Calls != 2 || got.Total.Errors != 0 {
+		t.Fatalf("unexpected path summary %s", output)
+	}
+}
+
 func TestTraceInitialExec(t *testing.T) {
 	args := []string{"/bin/true"}
 	opts := options{filter: "trace=execve"}
