@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"debug/elf"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -84,7 +85,7 @@ func TestAttachWaitErrorDetaches(t *testing.T) {
 	failWait := func(int, *syscall.WaitStatus, int, *syscall.Rusage) (int, error) {
 		return -1, waitErr
 	}
-	_, err := attachThreads(pid, 0, make(map[int]*task), failWait)
+	_, err := attachThreads(pid, 0, make(map[int]*task), failWait, options{}, time.Time{})
 	if !errors.Is(err, waitErr) {
 		skipIfPtraceDenied(t, err)
 		t.Fatalf("attach returned %v, want injected wait error", err)
@@ -110,6 +111,8 @@ func TestWaitAttached(t *testing.T) {
 			*st = syscall.WaitStatus(syscall.SIGTERM)
 		case 12:
 			return -1, syscall.ECHILD
+		case 14:
+			*st = 0x7f | syscall.WaitStatus(syscall.SIGTRAP)<<8 | ptraceEventStop<<16
 		case 13:
 			*st = 0x7f | syscall.WaitStatus(syscall.SIGSTOP)<<8
 		}
@@ -121,25 +124,25 @@ func TestWaitAttached(t *testing.T) {
 	if code != 7 || len(tasks) != 0 {
 		t.Fatalf("leader exit code %d, remaining tasks %v", code, tasks)
 	}
-	err := waitAttached([]int{12, 13}, tasks, 10, &code, wait)
-	if !errors.Is(err, syscall.ECHILD) || len(tasks) != 1 || tasks[13] == nil || !tasks[13].stopped {
+	err := waitAttached([]int{12, 13, 14}, tasks, 10, &code, wait)
+	if !errors.Is(err, syscall.ECHILD) || len(tasks) != 2 || tasks[13] == nil || tasks[14] == nil {
 		t.Fatalf("wait error %v, remaining tasks %v", err, tasks)
+	}
+	if sig, interrupt := tasks[13].pending(), tasks[14].pending(); sig != syscall.SIGSTOP || interrupt != 0 {
+		t.Fatalf("pending signals after SIGSTOP and interrupt: %d, %d", sig, interrupt)
 	}
 }
 
-func TestThreadIDs(t *testing.T) {
-	tids, err := threadIDs(threadGroup(os.Getpid()))
-	if err != nil {
-		t.Fatalf("list threads: %v", err)
+func traceOutput(t *testing.T, args []string, opts options, wantCode int) string {
+	t.Helper()
+	var output strings.Builder
+	opts.output = &output
+	code, err := trace(args, opts)
+	skipIfPtraceDenied(t, err)
+	if err != nil || code != wantCode {
+		t.Fatalf("trace %q returned %d and %v, want %d; output %q", args, code, err, wantCode, output.String())
 	}
-
-	if !slices.Contains(tids, os.Getpid()) {
-		t.Fatalf("thread list %v misses the current pid", tids)
-	}
-
-	if tids, err := threadIDs(-1); tids != nil || err != nil {
-		t.Fatalf("missing task dir got %v, %v, want nil and nil", tids, err)
-	}
+	return output.String()
 }
 
 // runs inside the traced binary, same bitness
@@ -165,23 +168,10 @@ func TestTraceSelfExec(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// child inherits the env, so the marker reaches it
 	t.Setenv("X9_TRACEE", "1")
-
-	var output bytes.Buffer
-	code, err := trace([]string{self, "-test.run=TestTraceeHelper"}, options{
-		filter: "trace=openat",
-		follow: true, // go tracee, follow its runtime threads
-		output: &output,
-	})
-	skipIfPtraceDenied(t, err)
-
-	if err != nil || code != 7 {
-		t.Fatalf("trace returned %d and %v", code, err)
-	}
-
-	if !strings.Contains(output.String(), `"/dev/null"`) {
-		t.Fatalf("missing helper open in trace %q", output.String())
+	got := traceOutput(t, []string{self, "-test.run=TestTraceeHelper"}, options{filter: "trace=openat", follow: true}, 7)
+	if !strings.Contains(got, `"/dev/null"`) {
+		t.Fatalf("missing helper open in trace %q", got)
 	}
 }
 
@@ -224,17 +214,7 @@ func TestTraceWorkerExec(t *testing.T) {
 	t.Setenv("X9_TRACEE_EXEC", "1")
 	t.Setenv("X9_TRACEE", "1")
 
-	var output bytes.Buffer
-	code, err := trace([]string{self, "-test.run=TestTraceeExecHelper"}, options{
-		filter: "trace=execve",
-		follow: true, // go tracee, follow its runtime threads
-		output: &output,
-	})
-	skipIfPtraceDenied(t, err)
-
-	if err != nil || code != 7 {
-		t.Fatalf("trace returned %d and %v, output %q", code, err, output.String())
-	}
+	traceOutput(t, []string{self, "-test.run=TestTraceeExecHelper"}, options{filter: "trace=execve", follow: true}, 7)
 }
 
 type lockedBuffer struct {
@@ -291,7 +271,7 @@ func TestTraceLaunchHold(t *testing.T) {
 
 	done := make(chan result, 1)
 	go func() {
-		code, err := trace([]string{"/bin/sh", "-c", command}, options{filter: "trace=kill", output: &output})
+		code, err := trace([]string{"/bin/sh", "-c", command}, options{signals: true, filter: "trace=kill", output: &output})
 		done <- result{code, err}
 	}()
 
@@ -327,9 +307,9 @@ func TestTraceLaunchHold(t *testing.T) {
 		}
 	}
 
-	// t is ptrace stop, T is plain group stop. Kill line must be out before we count the stop
+	// t is a ptrace stop, T is a group stop
 	stopped := func(state string) bool {
-		return (state == "T" || state == "t") && strings.Contains(output.String(), "kill(")
+		return (state == "T" || state == "t") && strings.Contains(output.String(), "SIGSTOP")
 	}
 	state := ""
 	for !stopped(state) {
@@ -337,7 +317,7 @@ func TestTraceLaunchHold(t *testing.T) {
 		state = procState(pid)
 		if !stopped(state) {
 			if time.Now().After(deadline) {
-				t.Skipf("tracee did not enter a group stop, last state %q", state)
+				t.Fatalf("missing SIGSTOP delivery or group stop, state %q, trace %q", state, output.String())
 			}
 			time.Sleep(5 * time.Millisecond)
 		}
@@ -365,6 +345,10 @@ func TestTraceLaunchHold(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("trace did not return after SIGCONT")
+	}
+	stop := fmt.Sprintf("[%d] --- SIGSTOP ---", pid)
+	if got := output.String(); strings.Count(got, stop) != 1 {
+		t.Fatalf("expected one signal delivery for the group stop: %q", got)
 	}
 }
 
@@ -429,12 +413,53 @@ func TestTraceFollowStopCont(t *testing.T) {
 	}
 }
 
+func TestSignalNames(t *testing.T) {
+	want := map[syscall.Signal]string{32: "SIGRTMIN", 34: "SIGRTMIN+2", 40: "SIGRTMIN+8"}
+	if strings.HasPrefix(runtime.GOARCH, "mips") {
+		want[7], want[16] = "SIGEMT", "SIGUSR1"
+	} else {
+		want[7], want[16] = "SIGBUS", "SIGSTKFLT"
+	}
+	for sig, name := range want {
+		if got := signalName(sig); got != name {
+			t.Errorf("signal %d: got %q, want %q", sig, got, name)
+		}
+	}
+}
+
+func TestStringPreview(t *testing.T) {
+	for data, want := range map[string]string{"ab": "ab...", "abc\x00": "abc", "abcd": "abc...", "": ""} {
+		if got := stringPreview([]byte(data), 3); got != want {
+			t.Errorf("%q: got %q, want %q", data, got, want)
+		}
+	}
+}
+
+func TestSocketAddress(t *testing.T) {
+	for _, tc := range []struct {
+		family uint16
+		data   []byte
+		want   string
+	}{
+		{syscall.AF_INET, []byte{2: 1, 3: 187, 4: 127, 7: 1, 15: 0}, "127.0.0.1:443"},
+		{syscall.AF_INET6, []byte{3: 80, 23: 1, 27: 0}, "[::1]:80"},
+		{syscall.AF_UNIX, []byte("\x00\x00/tmp/s\x00pad"), "/tmp/s"},
+		{syscall.AF_UNIX, []byte("\x00\x00\x00a\x00b"), "@a\x00b"},
+		{syscall.AF_INET, make([]byte, 4), ""},
+	} {
+		binary.NativeEndian.PutUint16(tc.data, tc.family)
+		if got := socketAddress(tc.data, 0); got != tc.want {
+			t.Errorf("%x: got %q, want %q", tc.data, got, tc.want)
+		}
+	}
+}
+
 func TestReadStrings(t *testing.T) {
-	if got := readStrings(0, 0); got == nil || len(got) != 0 {
+	if got := readStrings(0, 0, 256); got == nil || len(got) != 0 {
 		t.Fatalf("null argv got %v", got)
 	}
 	// unreadable vector, keep the raw pointer
-	if got := readStrings(0, 1); got != nil {
+	if got := readStrings(0, 1, 256); got != nil {
 		t.Fatalf("unreadable argv vector got %v", got)
 	}
 }
@@ -463,22 +488,6 @@ func TestDecodeTablesIgnoreUnknownSyscall(t *testing.T) {
 		t.Fatalf("unknown syscall resolved to %d", number)
 	}
 	name := syscallName(number)
-	if _, ok := pathArgs[name]; ok {
-		t.Fatalf("path arguments for %s", name)
-	}
-
-	if _, ok := argvArgs[name]; ok {
-		t.Fatalf("argv argument for %s", name)
-	}
-
-	if _, ok := dirfdArgs[name]; ok {
-		t.Fatalf("dirfd arguments for %s", name)
-	}
-
-	if _, ok := argDecodes[name]; ok {
-		t.Fatalf("argument decodes for %s", name)
-	}
-
 	if got, ok := symbolicArg(name, 0, 0xffffffffffffff9c); ok || got != "" {
 		t.Fatalf("symbolic value %q for %s", got, name)
 	}
@@ -507,15 +516,6 @@ func TestBitNames(t *testing.T) {
 	}
 }
 
-func TestErrnoText(t *testing.T) {
-	if got := errnoText(syscall.ENOENT); got != "ENOENT (no such file or directory)" {
-		t.Fatalf("errnoText(ENOENT) = %q", got)
-	}
-	if got, want := errnoText(syscall.Errno(0x1234)), syscall.Errno(0x1234).Error(); got != want {
-		t.Fatalf("errnoText(unknown) = %q, want %q", got, want)
-	}
-}
-
 func TestExitCode(t *testing.T) {
 	if got := exitCode(syscall.WaitStatus(7 << 8)); got != 7 {
 		t.Fatalf("exit status got %d", got)
@@ -527,7 +527,7 @@ func TestExitCode(t *testing.T) {
 }
 
 func TestRawArgValues(t *testing.T) {
-	c := &call{number: syscallNumberOf("execve"), args: [6]uint64{0xdead, 0xbeef, 1, 2, 3, 4}, paths: map[int]string{0: "/bin/true"}, argv: []string{"/bin/true"}}
+	c := &call{number: syscallNumberOf("execve"), args: [6]uint64{0xdead, 0xbeef, 1, 2, 3, 4}, quoted: map[int]string{0: "/bin/true"}, argv: []string{"/bin/true"}}
 	want := []string{"0xdead", "0xbeef", "0x1"}
 	if got := argValues("execve", c, true); !slices.Equal(got, want) {
 		t.Fatalf("raw values got %q, want %q", got, want)
@@ -536,26 +536,6 @@ func TestRawArgValues(t *testing.T) {
 	decoded := argValues("execve", c, false)
 	if decoded[0] != `"/bin/true"` || decoded[1] != `["/bin/true"]` {
 		t.Fatalf("decoded values got %q", decoded)
-	}
-}
-
-func TestSyntheticArgValues(t *testing.T) {
-	c := &call{number: syscallNumberOf("execve"), synthetic: true, paths: map[int]string{0: "/bin/true"}, argv: []string{"/bin/true"}}
-	want := []string{`"/bin/true"`, `["/bin/true"]`, "?"}
-	if got := argValues("execve", c, false); !slices.Equal(got, want) {
-		t.Fatalf("synthetic values got %q, want %q", got, want)
-	}
-
-	want = []string{"?", "?", "?"}
-	if got := argValues("execve", c, true); !slices.Equal(got, want) {
-		t.Fatalf("synthetic raw values got %q, want %q", got, want)
-	}
-
-	call := jsonCallFor(1, c, 0, false, false)
-	for i, arg := range call.Args[2:] {
-		if arg.Value != "?" {
-			t.Fatalf("synthetic JSON arg %d got %q, want ?", i+2, arg.Value)
-		}
 	}
 }
 
@@ -572,6 +552,19 @@ func TestRawError(t *testing.T) {
 	}
 }
 
+func TestCategoryFilter(t *testing.T) {
+	set, err := parseFilter("trace=%file,%process,brk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !set["openat"] || !set["execve"] || !set["brk"] || set["connect"] {
+		t.Fatal("expected file and process calls plus brk")
+	}
+	if _, err := parseFilter("trace=%network,%typo"); err == nil {
+		t.Fatal("accepted unknown category")
+	}
+}
+
 func TestReportCallFilters(t *testing.T) {
 	c := &call{number: 9999}
 	now := time.Now()
@@ -584,27 +577,12 @@ func TestReportCallFilters(t *testing.T) {
 		return out.String()
 	}
 
-	if run(options{passing: true}, false) == "" {
-		t.Fatal("passing call filtered by -z")
-	}
-
-	if run(options{passing: true}, true) != "" {
-		t.Fatal("failed call kept by -z")
-	}
-
-	if run(options{failed: true}, true) == "" {
-		t.Fatal("failed call filtered by -Z")
-	}
-
-	if run(options{failed: true}, false) != "" {
-		t.Fatal("passing call kept by -Z")
-	}
-	if run(options{failed: true, passing: true}, true) == "" {
-		t.Fatal("failed call filtered by -Z with -z")
-	}
-
-	if run(options{failed: true, passing: true}, false) != "" {
-		t.Fatal("passing call kept with -Z and -z")
+	for _, opts := range []options{{passing: true}, {failed: true}, {failed: true, passing: true}} {
+		for _, failed := range []bool{false, true} {
+			if shown := run(opts, failed) != ""; shown != (failed == opts.failed) {
+				t.Fatalf("-z=%t -Z=%t failed=%t shown=%t", opts.passing, opts.failed, failed, shown)
+			}
+		}
 	}
 
 	counts := map[string]totals{}
@@ -615,6 +593,11 @@ func TestReportCallFilters(t *testing.T) {
 
 	if len(counts) != 0 {
 		t.Fatalf("filtered failed call counted %v", counts)
+	}
+
+	c.elapsed = 10 * time.Millisecond
+	if run(options{minDuration: c.elapsed}, false) == "" || run(options{minDuration: c.elapsed + 1}, false) != "" {
+		t.Fatal("duration filter should include calls at the threshold and exclude shorter ones")
 	}
 }
 

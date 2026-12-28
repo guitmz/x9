@@ -10,6 +10,8 @@ import (
 
 var errLinuxOnly = errors.New("tracing requires Linux")
 
+func colourEnabled(*os.File) bool { return false }
+
 func trace(_ []string, _ options) (int, error) {
 	return 1, errLinuxOnly
 }

@@ -1,61 +1,47 @@
 # x9
 
-*X9 (xis nove) is [Brazilian Portuguese slang for a snitch](https://en.wiktionary.org/wiki/X9), which fits a tracer that tells you what a program is doing.*
-
-A syscall tracer written in Go for Linux on every Go architecture. 
+A Linux syscall tracer written in Go. [X9](https://en.wiktionary.org/wiki/X9) (xis nove) is Brazilian Portuguese slang for a snitch.
 
 ![Example x9 trace](.github/example.png)
 
-x9 started as a reimplementation of [grace](https://github.com/liamg/grace). I wanted its readable output plus some fixes and since I run [syscall.sh](https://syscall.sh) and its [API](https://api.syscall.sh), the kernel tables became the natural data source for the per architecture tables here.
-
 ## Install
 
-Get it from the GitHub release, via `go install github.com/guitmz/x9@latest` or build it yourself. 
+Download a [release](https://github.com/guitmz/x9/releases), build with `go build .` or run
 
-The generated tables are checked in, so you can build x9 with `go build .`.
+```sh
+go install github.com/guitmz/x9@latest
+```
 
-Run `go run ./gen -arch amd64 -fetch` to regenerate the amd64 table or `go generate ./...` for all architectures. The generator downloads missing JSON files from [syscall.sh](https://syscall.sh) and reuses the ones already in `gen/`.
+Requires Linux 5.3+ and permission to trace the process with ptrace.
 
 ## Usage
 
-```
-usage: x9 [options] -- command [args...]
-  -F	forward traced process stdio to the terminal
-  -N	prefix calls with the syscall number
-  -R	show raw hex values
-  -V	print version and exit
-  -Z	show failed calls
-  -c	show syscall counts and total time
-  -e string
-    	show named calls such as trace=openat,close
-  -f	follow child processes
-  -j	print calls as JSON lines
-  -m	print one argument per line
-  -no-color
-    	disable colour output
-  -o string
-    	write trace to a file
-  -p int
-    	attach to a process
-  -r	prefix calls with time since start
-  -x	dump buffers longer than 16 bytes in hex
-  -y	show file descriptor targets
-  -z	show passing calls
+```sh
+x9 -- ls -l
+x9 -p 1234
 ```
 
-An unfiltered command launch starts with `execve`. Attaching with `-p` picks up a running process. Pass `-F` to see the launched command's output.
-
-Unless you specify a file with `-o`, x9 writes text traces to stderr and JSON lines (`-j`) to stdout.
+x9 writes the trace to stderr and hides the command's output. Use `-F` to see both, or `-o trace.log` to save the trace.
 
 ```sh
-# Files opened and read by cat
-x9 -e trace=openat,read -- cat /etc/hostname
-
-# Only failed calls, one JSON object per line
+x9 -f -e trace=%network,close -- curl example.com
+x9 -T -min-duration 10ms -- sleep 1
+x9 -P /etc/hostname -c -- cat /etc/hostname
 x9 -j -Z -- cat /missing > failures.jsonl
 ```
 
-## Acknowledgements
+- `-e` accepts syscall names and categories such as `%file` and `%network`.
+- `-P` matches an exact path or an open descriptor pointing to it. Repeat it for more paths.
+- `-j` writes JSON lines to stdout. Add `-c` to summarise calls, errors and time in nanoseconds for each syscall.
 
-The output style and colours come from [grace](https://github.com/liamg/grace) and error focused output from [ctrace](https://github.com/automation-stack/ctrace). The syscall tables come from [syscall.sh](https://syscall.sh) data extracted from kernel sources.
+Run `x9 -h` for all options or `man -l ./x9.1` to read the [manual](x9.1).
 
+## Syscall tables
+
+The [syscall.sh](https://syscall.sh) tables are checked in. To regenerate them, run `go generate ./...` or `go run ./gen -arch amd64 -fetch` for amd64 only. The generator reuses JSON files in `gen/` and downloads missing ones.
+
+To update [categories.json](categories.json), run `cp ../syscall.sh/static/categories.json .` and rebuild.
+
+## Credits
+
+x9 started as a rewrite of [grace](https://github.com/liamg/grace). The output style and colours come from grace, and the error filtering from [ctrace](https://github.com/automation-stack/ctrace).

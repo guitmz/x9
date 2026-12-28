@@ -1,0 +1,48 @@
+{
+  "file": [
+    "_llseek", "access", "arm_fadvise64_64", "arm_sync_file_range", "cachestat", "chdir",
+    "chmod", "chown", "chown32", "chroot", "close", "close_range", "copy_file_range",
+    "creat", "dup", "dup2", "dup3", "faccessat", "faccessat2", "fadvise64", "fadvise64_64",
+    "fallocate", "fanotify_init", "fanotify_mark", "fchdir", "fchmod", "fchmodat",
+    "fchmodat2", "fchown", "fchown32", "fchownat", "fchroot", "fcntl", "fcntl64",
+    "fdatasync", "fgetxattr", "file_getattr", "file_setattr", "flistxattr", "flock",
+    "fremovexattr", "fsconfig", "fsetxattr", "fsmount", "fsopen", "fspick", "fstat",
+    "fstat64", "fstatat64", "fstatfs", "fstatfs64", "fsync", "ftruncate", "ftruncate64",
+    "futimesat", "getcwd", "getdents", "getdents64", "getxattr", "getxattrat",
+    "inotify_add_watch", "inotify_init", "inotify_init1", "inotify_rm_watch", "lchown",
+    "lchown32", "lgetxattr", "link", "linkat", "listmount", "listxattr", "listxattrat",
+    "llistxattr", "lremovexattr", "lseek", "lsetxattr", "lstat", "lstat64", "memfd_create",
+    "memfd_secret", "mkdir", "mkdirat", "mknod", "mknodat", "mount", "mount_setattr",
+    "move_mount", "name_to_handle_at", "newfstatat", "oldfstat", "oldlstat", "oldstat",
+    "open", "open_by_handle_at", "open_tree", "open_tree_attr", "openat", "openat2",
+    "pivot_root", "pread64", "preadv", "preadv2", "pwrite64", "pwritev", "pwritev2",
+    "quotactl", "quotactl_fd", "read", "readahead", "readdir", "readlink", "readlinkat",
+    "readv", "removexattr", "removexattrat", "rename", "renameat", "renameat2", "rmdir",
+    "sendfile", "sendfile64", "setxattr", "setxattrat", "splice", "stat", "stat64",
+    "statfs", "statfs64", "statmount", "statx", "symlink", "symlinkat", "sync",
+    "sync_file_range", "sync_file_range2", "syncfs", "truncate", "truncate64", "umask",
+    "umount", "umount2", "unlink", "unlinkat", "utime", "utimensat", "utimensat_time64",
+    "utimes", "write", "writev"
+  ],
+  "network": [
+    "accept", "accept4", "bind", "connect", "getpeername", "getsockname", "getsockopt",
+    "listen", "recv", "recvfrom", "recvmmsg", "recvmmsg_time64", "recvmsg", "send",
+    "sendmmsg", "sendmsg", "sendto", "setsockopt", "shutdown", "socket", "socketcall",
+    "socketpair"
+  ],
+  "process": [
+    "clone", "clone3", "execve", "execveat", "exit", "exit_group", "fork", "getpgid",
+    "getpgrp", "getpid", "getppid", "getsid", "gettid", "kill", "pidfd_getfd", "pidfd_open",
+    "pidfd_send_signal", "prctl", "ptrace", "set_tid_address", "setns", "setpgid", "setsid",
+    "tgkill", "tkill", "unshare", "vfork", "wait4", "waitid", "waitpid"
+  ],
+  "memory": [
+    "brk", "get_mempolicy", "madvise", "map_shadow_stack", "mbind", "membarrier",
+    "memfd_create", "memfd_secret", "migrate_pages", "mincore", "mlock", "mlock2",
+    "mlockall", "mmap", "mmap2", "move_pages", "mprotect", "mremap", "mseal", "msync",
+    "munlock", "munlockall", "munmap", "pkey_alloc", "pkey_free", "pkey_mprotect",
+    "process_madvise", "process_mrelease", "process_vm_readv", "process_vm_writev",
+    "remap_file_pages", "set_mempolicy", "set_mempolicy_home_node", "shmat", "shmdt",
+    "shmget", "userfaultfd"
+  ]
+}
