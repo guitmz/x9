@@ -24,7 +24,7 @@ type options struct {
 	preview              int
 	summary, json        bool
 	filter               string
-	filterSet            map[string]bool
+	outputPath           string
 	paths                map[string]bool
 	output               io.Writer
 	colour               bool
@@ -47,7 +47,6 @@ func main() {
 
 	var (
 		opts     options
-		output   string
 		noColour bool
 	)
 
@@ -92,7 +91,7 @@ func main() {
 	flag.BoolVar(&opts.json, "j", false, "print calls as JSON lines")
 	flag.BoolVar(&noColour, "no-color", false, "disable colour output")
 	flag.StringVar(&opts.filter, "e", "", "filter calls by name or category, e.g. trace=%network,close")
-	flag.StringVar(&output, "o", "", "write trace to a file")
+	flag.StringVar(&opts.outputPath, "o", "", "write trace to a file")
 	flag.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: x9 [options] -- command [args...]")
 		fmt.Fprintln(os.Stderr, "       x9 [options] -p pid")
@@ -126,29 +125,11 @@ func main() {
 		os.Exit(2)
 	}
 
-	file := defaultOutput(opts.json)
-	if output != "" {
-		var err error
-		file, err = os.Create(output)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-	}
-	opts.output = file
-
-	opts.colour = !noColour && !opts.json && colourEnabled(file)
+	opts.colour = !noColour && !opts.json
 	code, err := trace(args, opts)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		code = 1
-	}
-
-	if output != "" {
-		if err := file.Close(); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			code = 1
-		}
 	}
 	os.Exit(code)
 }

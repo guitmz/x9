@@ -44,7 +44,8 @@ type call struct {
 
 type task struct {
 	call                   *call
-	stopped, dying, launch bool
+	status                 syscall.WaitStatus
+	launch, awaitingParent bool
 }
 
 type totals struct {
@@ -89,12 +90,11 @@ func ptraceCommand(request, pid, data uintptr) error {
 	return nil
 }
 
-func trace(args []string, opts options) (int, error) {
+func trace(args []string, opts options) (code int, err error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	var err error
-	opts.filterSet, err = parseFilter(opts.filter)
+	filter, err := parseFilter(opts.filter)
 	if err != nil {
 		return 1, err
 	}
@@ -114,6 +114,23 @@ func trace(args []string, opts options) (int, error) {
 			return 1, err
 		}
 		cmd = exec.Command(self, append([]string{"__launch", launchPath}, args...)...)
+	}
+	if opts.outputPath != "" {
+		var file *os.File
+		file, err = os.Create(opts.outputPath)
+		if err != nil {
+			return 1, err
+		}
+		defer func() { err = errors.Join(err, file.Close()) }()
+		opts.output = file
+	} else if opts.output == nil {
+		opts.output = defaultOutput(opts.json)
+	}
+	if file, ok := opts.output.(*os.File); ok && opts.colour {
+		opts.colour = colourEnabled(file)
+	}
+
+	if cmd != nil {
 		if opts.forward {
 			cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 			// keep tracee prints off the stdout JSON stream
@@ -127,9 +144,7 @@ func trace(args []string, opts options) (int, error) {
 		}
 
 		pid = cmd.Process.Pid
-		defer func() {
-			_ = cmd.Process.Release()
-		}()
+		defer func() { _ = cmd.Process.Release() }()
 	}
 
 	tasks := make(map[int]*task)
@@ -139,8 +154,8 @@ func trace(args []string, opts options) (int, error) {
 	dead := map[int]bool{}
 	defer func() {
 		for tid, t := range tasks {
-			if t.stopped {
-				_ = syscall.PtraceDetach(tid)
+			if t.status.Stopped() {
+				_ = t.detach(tid)
 			}
 		}
 	}()
@@ -155,14 +170,23 @@ func trace(args []string, opts options) (int, error) {
 
 	var status syscall.WaitStatus
 	if cmd != nil {
+		pending := true
+		defer func() {
+			if pending {
+				_ = cmd.Process.Kill()
+				_ = cmd.Wait()
+			}
+		}()
 		// reap the SIGSTOP, seize, continue into exec
 		status, err = waitThread(syscall.Wait4, pid, syscall.WUNTRACED)
 		if err != nil {
+			pending = !errors.Is(err, syscall.ECHILD)
 			return 1, err
 		}
 
 		if !status.Stopped() {
 			if status.Exited() || status.Signaled() {
+				pending = false
 				return exitCode(status), nil
 			}
 			return 1, fmt.Errorf("unexpected launcher wait status %v", status)
@@ -176,7 +200,7 @@ func trace(args []string, opts options) (int, error) {
 
 		// registers hold the launcher argv, so report the typed command
 		number := syscallNumberOf("execve")
-		if number != unknownSyscall && (opts.paths == nil || opts.paths[resolvePath(pid, atFDCWD, launchPath)]) {
+		if number != unknownSyscall && (filter == nil || filter["execve"]) && (opts.paths == nil || opts.paths[resolvePath(pid, atFDCWD, launchPath)]) {
 			argv := args
 			if opts.preview > 0 && !opts.raw && !opts.summary {
 				argv = make([]string, len(args))
@@ -195,9 +219,10 @@ func trace(args []string, opts options) (int, error) {
 		if err := syscall.PtraceSyscall(pid, 0); err != nil {
 			return 1, err
 		}
+		pending = false
 	} else {
 		rootTID = threadGroup(pid)
-		rootCode, err = attachThreads(rootTID, flags, tasks, syscall.Wait4)
+		rootCode, err = attachThreads(rootTID, flags, tasks, syscall.Wait4, opts, start)
 		if err != nil {
 			return 1, err
 		}
@@ -223,8 +248,8 @@ loop:
 				}
 				// stop running threads so deferred detach works
 				for tid, t := range tasks {
-					if !t.stopped {
-						t.stopped = stopThread(tid) == nil
+					if !t.status.Stopped() {
+						_ = t.stop(tid)
 					}
 				}
 				break loop
@@ -246,7 +271,7 @@ loop:
 				continue
 			}
 			// initial stop may arrive before the fork event names the child
-			t = &task{}
+			t = &task{awaitingParent: true}
 			tasks[tid] = t
 		}
 
@@ -262,7 +287,9 @@ loop:
 					return 1, err
 				}
 			}
-			dead[tid] = true
+			if t.awaitingParent {
+				dead[tid] = true
+			}
 			delete(tasks, tid)
 			continue
 		}
@@ -271,21 +298,9 @@ loop:
 			continue
 		}
 
-		t.stopped = true
-		sig := 0
-		event := int(status) >> 16
+		t.status = status
 		cause := status.TrapCause()
 		switch {
-		case event == ptraceEventStop:
-			// group stop arrives as an event stop with the stop signal
-			switch status.StopSignal() {
-			case syscall.SIGSTOP, syscall.SIGTSTP, syscall.SIGTTIN, syscall.SIGTTOU:
-				// hold the group stop until SIGCONT
-				if err := ptraceCommand(ptraceListen, uintptr(tid), 0); err != nil && !errors.Is(err, syscall.ESRCH) {
-					return 1, err
-				}
-				continue
-			}
 		case cause == syscall.PTRACE_EVENT_CLONE || cause == syscall.PTRACE_EVENT_FORK || cause == syscall.PTRACE_EVENT_VFORK:
 			child, err := syscall.PtraceGetEventMsg(tid)
 			if errors.Is(err, syscall.ESRCH) {
@@ -297,7 +312,11 @@ loop:
 				return 1, err
 			}
 
-			if !dead[int(child)] && tasks[int(child)] == nil {
+			if c := tasks[int(child)]; c != nil {
+				c.awaitingParent = false
+			} else if dead[int(child)] {
+				delete(dead, int(child))
+			} else {
 				tasks[int(child)] = &task{}
 			}
 		case cause == syscall.PTRACE_EVENT_EXEC:
@@ -316,6 +335,8 @@ loop:
 				// move the pending execve to the new tid
 				tasks[tid] = old
 				delete(tasks, int(msg))
+				old.awaitingParent = t.awaitingParent
+				old.status = status
 				t = old
 			}
 			// exec event replaces the syscall exit
@@ -326,7 +347,6 @@ loop:
 				}
 				t.call = nil
 			}
-		case cause > 0:
 		case status.StopSignal() == syscall.SIGTRAP|0x80:
 			// the kernel fills a struct ptrace_syscall_info, 88 bytes on 64 bit and less on 32 bit, so a fixed 88 byte buffer always fits
 			var info [88]byte
@@ -334,9 +354,8 @@ loop:
 			if errno == syscall.ESRCH {
 				// dead but exit event queued, keep task for rootCode
 				t.call = nil
-				t.dying = true
-				dead[tid] = true
-				break
+				t.status = 0
+				continue
 			}
 
 			if errno != 0 {
@@ -362,12 +381,16 @@ loop:
 					break
 				}
 
+				name := syscallName(number)
+				if filter != nil && !filter[name] {
+					t.call = nil
+					break
+				}
 				c := &call{number: number, quoted: map[int]string{}}
 				for i := range c.args {
 					c.args[i] = binary.NativeEndian.Uint64(info[32+i*8:])
 				}
 
-				name := syscallName(number)
 				if !c.capturePaths(tid, name, opts) {
 					t.call = nil
 					break
@@ -414,70 +437,59 @@ loop:
 					t.call = nil
 				}
 			}
-		default:
-			sig = int(status.StopSignal())
-			if opts.signals && !opts.summary && !t.launch {
-				if err := reportSignal(opts, tid, status.StopSignal(), start); err != nil {
-					// plain detach would swallow the pending signal
-					if ptraceCommand(syscall.PTRACE_DETACH, uintptr(tid), uintptr(sig)) == nil {
-						t.stopped = false
-					}
-					return 1, err
-				}
-			}
 		}
-		if !t.dying {
-			if err := syscall.PtraceSyscall(tid, sig); err != nil && !errors.Is(err, syscall.ESRCH) {
-				return 1, err
-			}
+		if err := t.resume(tid, opts, start); err != nil {
+			return 1, err
 		}
-		t.stopped = false
 	}
 	if opts.summary {
-		var sum totals
-		for _, c := range counts {
-			sum.Calls += c.Calls
-			sum.Errors += c.Errors
-			sum.Duration += c.Duration
-		}
-
-		if opts.json {
-			err := json.NewEncoder(opts.output).Encode(struct {
-				Syscalls map[string]totals `json:"syscalls"`
-				Total    totals            `json:"total"`
-			}{counts, sum})
-			if err != nil {
-				return 1, err
-			}
-			return rootCode, nil
-		}
-
-		rows := [][6]string{{"syscall", "calls", "errors", "time", "time %", "usecs/call"}}
-		addRow := func(name string, c totals) {
-			rows = append(rows, [6]string{
-				name, strconv.Itoa(c.Calls), strconv.Itoa(c.Errors), c.Duration.String(),
-				percentOf(c.Duration, sum.Duration), usecsPerCall(c.Duration, c.Calls),
-			})
-		}
-		for _, name := range slices.Sorted(maps.Keys(counts)) {
-			addRow(name, counts[name])
-		}
-		addRow("total", sum)
-
-		var widths [6]int
-		for _, row := range rows {
-			for j, s := range row {
-				widths[j] = max(widths[j], len(s))
-			}
-		}
-
-		for _, row := range rows {
-			if _, err := fmt.Fprintf(opts.output, "%-*s  %*s  %*s  %*s  %*s  %*s\n", widths[0], row[0], widths[1], row[1], widths[2], row[2], widths[3], row[3], widths[4], row[4], widths[5], row[5]); err != nil {
-				return 1, err
-			}
+		if err := writeSummary(opts, counts); err != nil {
+			return 1, err
 		}
 	}
 	return rootCode, nil
+}
+
+func writeSummary(opts options, counts map[string]totals) error {
+	var sum totals
+	for _, c := range counts {
+		sum.Calls += c.Calls
+		sum.Errors += c.Errors
+		sum.Duration += c.Duration
+	}
+
+	if opts.json {
+		return json.NewEncoder(opts.output).Encode(struct {
+			Syscalls map[string]totals `json:"syscalls"`
+			Total    totals            `json:"total"`
+		}{counts, sum})
+	}
+
+	rows := [][6]string{{"syscall", "calls", "errors", "time", "time %", "usecs/call"}}
+	addRow := func(name string, c totals) {
+		rows = append(rows, [6]string{
+			name, strconv.Itoa(c.Calls), strconv.Itoa(c.Errors), c.Duration.String(),
+			percentOf(c.Duration, sum.Duration), usecsPerCall(c.Duration, c.Calls),
+		})
+	}
+	for _, name := range slices.Sorted(maps.Keys(counts)) {
+		addRow(name, counts[name])
+	}
+	addRow("total", sum)
+
+	var widths [6]int
+	for _, row := range rows {
+		for j, s := range row {
+			widths[j] = max(widths[j], len(s))
+		}
+	}
+
+	for _, row := range rows {
+		if _, err := fmt.Fprintf(opts.output, "%-*s  %*s  %*s  %*s  %*s  %*s\n", widths[0], row[0], widths[1], row[1], widths[2], row[2], widths[3], row[3], widths[4], row[4], widths[5], row[5]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type waitFunc func(int, *syscall.WaitStatus, int, *syscall.Rusage) (int, error)
@@ -491,7 +503,7 @@ func waitThread(wait waitFunc, tid, flags int) (syscall.WaitStatus, error) {
 	}
 }
 
-func attachThreads(tgid, flags int, tasks map[int]*task, wait waitFunc) (code int, err error) {
+func attachThreads(tgid, flags int, tasks map[int]*task, wait waitFunc, opts options, start time.Time) (code int, err error) {
 	seized := map[int]bool{}
 	defer func() {
 		if err == nil {
@@ -499,15 +511,18 @@ func attachThreads(tgid, flags int, tasks map[int]*task, wait waitFunc) (code in
 		}
 		for tid := range seized {
 			t := tasks[tid]
-			if t == nil || !t.stopped {
-				if stopErr := stopThread(tid); stopErr != nil {
+			if t == nil {
+				t = &task{}
+			}
+			if !t.status.Stopped() {
+				if stopErr := t.stop(tid); stopErr != nil {
 					if !errors.Is(stopErr, syscall.ESRCH) {
 						err = errors.Join(err, fmt.Errorf("stop thread %d for detach: %w", tid, stopErr))
 					}
 					continue
 				}
 			}
-			if detachErr := syscall.PtraceDetach(tid); detachErr != nil && !errors.Is(detachErr, syscall.ESRCH) {
+			if detachErr := t.detach(tid); detachErr != nil && !errors.Is(detachErr, syscall.ESRCH) {
 				err = errors.Join(err, fmt.Errorf("detach thread %d: %w", tid, detachErr))
 			}
 			delete(tasks, tid)
@@ -564,23 +579,62 @@ func attachThreads(tgid, flags int, tasks map[int]*task, wait waitFunc) (code in
 	}
 
 	for tid, t := range tasks {
-		if err := syscall.PtraceSyscall(tid, 0); err != nil && !errors.Is(err, syscall.ESRCH) {
+		if err := t.resume(tid, opts, start); err != nil {
 			return 1, fmt.Errorf("resume thread %d: %w", tid, err)
 		}
-		t.stopped = false
 	}
 	return code, nil
 }
 
-func stopThread(tid int) error {
+func (t *task) pending() syscall.Signal {
+	sig := t.status.StopSignal()
+	if t.status>>16 != 0 || sig == syscall.SIGTRAP|0x80 {
+		return 0
+	}
+	return sig
+}
+
+func isGroupStop(sig syscall.Signal) bool {
+	return sig == syscall.SIGSTOP || sig == syscall.SIGTSTP || sig == syscall.SIGTTIN || sig == syscall.SIGTTOU
+}
+
+func (t *task) resume(tid int, opts options, start time.Time) error {
+	sig := t.pending()
+	if sig != 0 && opts.signals && !opts.summary && !t.launch {
+		if err := reportSignal(opts, tid, sig, start); err != nil {
+			return err
+		}
+	}
+	var err error
+	if t.status>>16 == ptraceEventStop && isGroupStop(t.status.StopSignal()) {
+		err = ptraceCommand(ptraceListen, uintptr(tid), 0)
+	} else {
+		err = syscall.PtraceSyscall(tid, int(sig))
+	}
+	if err != nil && !errors.Is(err, syscall.ESRCH) {
+		return err
+	}
+	t.status = 0
+	return nil
+}
+
+func (t *task) detach(tid int) error {
+	return ptraceCommand(syscall.PTRACE_DETACH, uintptr(tid), uintptr(t.pending()))
+}
+
+func (t *task) stop(tid int) error {
 	if err := ptraceCommand(ptraceInterrupt, uintptr(tid), 0); err != nil {
 		return err
 	}
 	st, err := waitThread(syscall.Wait4, tid, syscall.WALL)
-	if err == nil && !st.Stopped() {
+	if err != nil {
+		return err
+	}
+	if !st.Stopped() {
 		return syscall.ESRCH
 	}
-	return err
+	t.status = st
+	return nil
 }
 
 func waitAttached(tids []int, tasks map[int]*task, leader int, code *int, wait waitFunc) error {
@@ -591,7 +645,7 @@ func waitAttached(tids []int, tasks map[int]*task, leader int, code *int, wait w
 		case err != nil:
 			waitErr = errors.Join(waitErr, fmt.Errorf("wait for thread %d during attach: %w", tid, err))
 		case st.Stopped():
-			tasks[tid] = &task{stopped: true}
+			tasks[tid] = &task{status: st}
 		case st.Exited() || st.Signaled():
 			if tid == leader {
 				*code = exitCode(st)
@@ -672,7 +726,7 @@ func reportCall(opts options, tid int, c *call, result int64, failed bool, count
 	}
 	name := syscallName(c.number)
 	// -Z wins when both filters are given
-	if !matchFilter(opts.filterSet, name) || (opts.failed && !failed) || (opts.passing && !opts.failed && failed) {
+	if (opts.failed && !failed) || (opts.passing && !opts.failed && failed) {
 		return nil
 	}
 	if opts.summary {
@@ -812,10 +866,6 @@ func parseFilter(filter string) (map[string]bool, error) {
 	return set, nil
 }
 
-func matchFilter(set map[string]bool, name string) bool {
-	return set == nil || set[name]
-}
-
 const wordSize = strconv.IntSize / 8
 
 func wordValue(word []byte) uint64 {
@@ -839,8 +889,8 @@ func peekWords(pid int, addr uintptr, max int64, stopAtNUL bool) []byte {
 	}
 
 	// one process_vm_readv instead of a ptrace call per word
+	data := make([]byte, max)
 	if processVMReadv != unknownSyscall {
-		data := make([]byte, max)
 		local := iovec{uintptr(unsafe.Pointer(&data[0])), uintptr(max)}
 		remote := iovec{addr, uintptr(max)}
 		n, _, errno := syscall.Syscall6(uintptr(processVMReadv), uintptr(pid), uintptr(unsafe.Pointer(&local)), 1, uintptr(unsafe.Pointer(&remote)), 1, 0)
@@ -848,30 +898,27 @@ func peekWords(pid int, addr uintptr, max int64, stopAtNUL bool) []byte {
 
 		if errno == 0 {
 			data = data[:n]
-			if i := bytes.IndexByte(data, 0); stopAtNUL && i >= 0 {
-				data = data[:i+1]
+			if stopAtNUL {
+				if i := bytes.IndexByte(data, 0); i >= 0 {
+					data = data[:i+1]
+				}
 			}
 			return data
 		}
 	}
 
-	data := make([]byte, 0, max)
-	for int64(len(data)) < max {
-		var word [wordSize]byte
-		n, err := syscall.PtracePeekData(pid, addr+uintptr(len(data)), word[:])
+	for offset := 0; offset < len(data); {
+		chunk := data[offset:min(offset+wordSize, len(data))]
+		n, err := syscall.PtracePeekData(pid, addr+uintptr(offset), chunk)
 		if err != nil || n <= 0 {
-			break
+			return data[:offset]
 		}
-
-		chunk := word[:int(min(int64(n), max-int64(len(data))))]
 		if stopAtNUL {
-			for i, b := range chunk {
-				if b == 0 {
-					return append(data, chunk[:i+1]...)
-				}
+			if i := bytes.IndexByte(chunk[:n], 0); i >= 0 {
+				return data[:offset+i+1]
 			}
 		}
-		data = append(data, chunk...)
+		offset += n
 	}
 	return data
 }
@@ -1068,7 +1115,12 @@ func (c *call) capturePaths(tid int, name string, opts options) bool {
 		if c.args[i] == 0 {
 			continue
 		}
-		data := peekWords(tid, uintptr(c.args[i]), syscall.PathMax, true)
+		addr := uintptr(c.args[i])
+		const first = 256
+		data := peekWords(tid, addr, first, true)
+		if len(data) == first && data[first-1] != 0 {
+			data = append(data, peekWords(tid, addr+first, syscall.PathMax-first, true)...)
+		}
 		if decode {
 			c.quoted[i] = stringPreview(data, cmp.Or(opts.preview, 256))
 		}
@@ -1170,6 +1222,11 @@ func readArgv(pointer func(int) (uint64, bool), value func(uint64) string) []str
 var argvArgs = map[string]int{"execve": 1, "execveat": 2}
 
 var pathArgs = map[string][]int{
+	"creat": {0}, "link": {0, 1}, "chmod": {0}, "chown": {0}, "lchown": {0}, "chown32": {0}, "lchown32": {0},
+	"oldstat": {0}, "oldlstat": {0}, "uselib": {0}, "acct": {0}, "swapon": {0}, "swapoff": {0}, "quotactl": {1},
+	"mount": {0, 1}, "umount": {0}, "umount2": {0}, "pivot_root": {0, 1},
+	"open_tree": {1}, "open_tree_attr": {1}, "move_mount": {1, 3}, "mount_setattr": {1}, "fspick": {1},
+	"file_getattr": {1}, "file_setattr": {1}, "getxattrat": {1}, "setxattrat": {1}, "listxattrat": {1}, "removexattrat": {1},
 	"open": {0}, "stat": {0}, "lstat": {0}, "stat64": {0}, "lstat64": {0}, "fstatat64": {1}, "access": {0}, "execve": {0}, "chdir": {0}, "rename": {0, 1},
 	"mkdir": {0}, "rmdir": {0}, "unlink": {0}, "readlink": {0},
 	"openat": {1}, "mkdirat": {1}, "mknodat": {1}, "fchownat": {1}, "newfstatat": {1}, "unlinkat": {1},

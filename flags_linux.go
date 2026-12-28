@@ -64,6 +64,8 @@ func signalName(sig syscall.Signal) string {
 const atFDCWD = -100
 
 var dirfdArgs = map[string][]int{
+	"open_tree": {0}, "open_tree_attr": {0}, "move_mount": {0, 2}, "mount_setattr": {0}, "fspick": {0},
+	"file_getattr": {0}, "file_setattr": {0}, "getxattrat": {0}, "setxattrat": {0}, "listxattrat": {0}, "removexattrat": {0},
 	"openat": {0}, "fstatat64": {0}, "mkdirat": {0}, "mknodat": {0}, "fchownat": {0}, "newfstatat": {0}, "unlinkat": {0},
 	"renameat": {0, 2}, "linkat": {0, 2}, "symlinkat": {1}, "readlinkat": {0}, "fchmodat": {0},
 	"faccessat": {0}, "utimensat": {0}, "fanotify_mark": {3}, "name_to_handle_at": {0}, "execveat": {0},
@@ -110,6 +112,7 @@ var protBits = []bitName{
 // no MAP_STACK/HUGETLB/32BIT, not on every 32 bit target
 var mmapFlagBits = []bitName{
 	{0, "MAP_FILE"},
+	{0x03, "MAP_SHARED_VALIDATE"},
 	{syscall.MAP_SHARED, "MAP_SHARED"},
 	{syscall.MAP_PRIVATE, "MAP_PRIVATE"},
 	{syscall.MAP_FIXED, "MAP_FIXED"},

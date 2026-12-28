@@ -88,10 +88,47 @@ func TestTracePathCommand(t *testing.T) {
 	}
 }
 
-func TestTraceCommandNotFound(t *testing.T) {
-	_, err := trace([]string{"x9-definitely-not-a-binary"}, options{output: io.Discard})
-	if err == nil || !strings.Contains(err.Error(), "not found") {
-		t.Fatalf("missing command: %v", err)
+func TestInvalidTracePreservesOutput(t *testing.T) {
+	path := t.TempDir() + "/trace"
+	if err := os.WriteFile(path, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ command, filter string }{
+		{"/bin/sh", "trace=no_such_syscall"},
+		{"x9-definitely-not-a-binary", ""},
+	} {
+		if _, err := trace([]string{tc.command}, options{outputPath: path, filter: tc.filter}); err == nil {
+			t.Fatalf("accepted %v", tc)
+		}
+		if data, err := os.ReadFile(path); err != nil || string(data) != "keep" {
+			t.Fatalf("output after %v: %q, %v", tc, data, err)
+		}
+	}
+}
+
+func TestRenameatPaths(t *testing.T) {
+	if from := os.Getenv("X9_RENAME_FROM"); from != "" {
+		openDir := func(path string) int {
+			fd, err := syscall.Open(path, syscall.O_DIRECTORY|syscall.O_RDONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = syscall.Close(fd) })
+			return fd
+		}
+		if err := syscall.Renameat(openDir(from), "old", openDir(os.Getenv("X9_RENAME_TO")), "new"); err != syscall.ENOENT {
+			t.Fatal(err)
+		}
+		return
+	}
+	from, to := t.TempDir(), t.TempDir()
+	t.Setenv("X9_RENAME_FROM", from)
+	t.Setenv("X9_RENAME_TO", to)
+	for _, path := range []string{from + "/old", to + "/new"} {
+		got := traceOutput(t, []string{os.Args[0], "-test.run=^TestRenameatPaths$"}, options{follow: true, filter: "trace=renameat", paths: map[string]bool{path: true}}, 0)
+		if !strings.Contains(got, "renameat(") {
+			t.Fatalf("missing renameat for %s: %q", path, got)
+		}
 	}
 }
 
@@ -474,6 +511,7 @@ func TestFlagDecoders(t *testing.T) {
 	}{
 		{"mmap", 2, syscall.PROT_READ | syscall.PROT_WRITE, "PROT_READ|PROT_WRITE"},
 		{"mmap", 2, syscall.PROT_NONE, "PROT_NONE"},
+		{"mmap", 3, 0x03, "MAP_SHARED_VALIDATE"},
 		{"mmap", 3, syscall.MAP_PRIVATE | syscall.MAP_ANONYMOUS, "MAP_PRIVATE|MAP_ANONYMOUS"},
 		{"clone", 0, syscall.CLONE_VM | syscall.CLONE_FS, "CLONE_VM|CLONE_FS"},
 		{"wait4", 2, syscall.WNOHANG | syscall.WUNTRACED, "WNOHANG|WUNTRACED"},

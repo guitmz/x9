@@ -2,16 +2,19 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"go/format"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -35,15 +38,15 @@ var syscallSource = map[string]string{
 }
 
 type entry struct {
-	Nr        uint64  `json:"nr"`
+	Nr        *uint64 `json:"nr"`
 	Name      string  `json:"name"`
 	RemovedIn *string `json:"removed_in"`
-	Arg0      *string `json:"arg0"`
-	Arg1      *string `json:"arg1"`
-	Arg2      *string `json:"arg2"`
-	Arg3      *string `json:"arg3"`
-	Arg4      *string `json:"arg4"`
-	Arg5      *string `json:"arg5"`
+	Arg0      string  `json:"arg0"`
+	Arg1      string  `json:"arg1"`
+	Arg2      string  `json:"arg2"`
+	Arg3      string  `json:"arg3"`
+	Arg4      string  `json:"arg4"`
+	Arg5      string  `json:"arg5"`
 }
 
 type syscall struct {
@@ -61,10 +64,7 @@ func main() {
 	var arches []string
 	switch {
 	case *all:
-		for a := range syscallSource {
-			arches = append(arches, a)
-		}
-		sort.Strings(arches)
+		arches = slices.Sorted(maps.Keys(syscallSource))
 	case *arch != "":
 		arches = []string{*arch}
 	default:
@@ -85,56 +85,89 @@ func generateArch(arch string, fetch bool) error {
 	}
 
 	input := filepath.Join("gen", slug+"-syscalls.json")
-	if fetch {
-		if err := fetchTable(slug, input); err != nil {
-			return err
-		}
-	}
-
 	data, err := os.ReadFile(input)
+	missing := fetch && errors.Is(err, os.ErrNotExist)
+	if missing {
+		data, err = fetchTable(slug)
+	}
 	if err != nil {
 		return fmt.Errorf("read %s table: %w", slug, err)
 	}
+	calls, err := parseTable(data)
+	if err != nil {
+		return fmt.Errorf("parse %s table: %w", slug, err)
+	}
+	formatted, err := format.Source([]byte(generate(calls, arch, slug)))
+	if err != nil {
+		return fmt.Errorf("format %s table: %w", slug, err)
+	}
+	if missing {
+		if err := writeFile(input, data); err != nil {
+			return err
+		}
+	}
+	return writeFile("args_linux_"+arch+".go", formatted)
+}
 
+func parseTable(data []byte) ([]syscall, error) {
 	var table struct {
 		Syscalls []entry `json:"syscalls"`
 	}
-
 	if err := json.Unmarshal(data, &table); err != nil {
-		return fmt.Errorf("parse %s table: %w", slug, err)
+		return nil, err
 	}
-
 	calls := make([]syscall, 0, len(table.Syscalls))
 	for _, e := range table.Syscalls {
 		if e.RemovedIn != nil {
 			continue
 		}
-		calls = append(calls, syscall{nr: e.Nr, name: e.Name, args: e.args()})
+		if e.Nr == nil || strings.TrimSpace(e.Name) == "" {
+			return nil, errors.New("missing syscall number or name")
+		}
+		args := [6]string{e.Arg0, e.Arg1, e.Arg2, e.Arg3, e.Arg4, e.Arg5}
+		for i, arg := range args {
+			args[i] = ident(arg)
+		}
+		calls = append(calls, syscall{nr: *e.Nr, name: e.Name, args: args})
 	}
-	sort.Slice(calls, func(i, j int) bool { return calls[i].nr < calls[j].nr })
-
-	formatted, err := format.Source([]byte(generate(calls, arch, slug)))
-	if err != nil {
-		return fmt.Errorf("format %s table: %w", slug, err)
+	if len(calls) == 0 {
+		return nil, errors.New("no active syscalls")
 	}
-	return os.WriteFile("args_linux_"+arch+".go", formatted, 0o644)
+	slices.SortFunc(calls, func(a, b syscall) int { return cmp.Compare(a.nr, b.nr) })
+	for i := 1; i < len(calls); i++ {
+		if calls[i].nr == calls[i-1].nr {
+			return nil, fmt.Errorf("duplicate syscall number %d", calls[i].nr)
+		}
+	}
+	return calls, nil
 }
 
-func fetchTable(slug, path string) error {
-	if _, err := os.Stat(path); err == nil {
-		return nil
+func writeFile(path string, data []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".syscalls-*")
+	if err != nil {
+		return err
 	}
+	defer func() { _ = os.Remove(f.Name()) }()
+	if _, err = f.Write(data); err == nil {
+		err = f.Chmod(0o644)
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
+}
 
+func fetchTable(slug string) ([]byte, error) {
 	url := "https://syscall.sh/" + slug + "/syscalls.json"
 	var lastErr error
 	for range 2 {
 		data, err := download(url)
 		if err == nil {
-			return os.WriteFile(path, data, 0o644)
+			return data, nil
 		}
 		lastErr = err
 	}
-	return fmt.Errorf("fetch %s: %w", url, lastErr)
+	return nil, fmt.Errorf("fetch %s: %w", url, lastErr)
 }
 
 func download(url string) ([]byte, error) {
@@ -148,16 +181,6 @@ func download(url string) ([]byte, error) {
 		return nil, fmt.Errorf("%s", resp.Status)
 	}
 	return io.ReadAll(resp.Body)
-}
-
-func (e entry) args() [6]string {
-	var args [6]string
-	for i, arg := range [6]*string{e.Arg0, e.Arg1, e.Arg2, e.Arg3, e.Arg4, e.Arg5} {
-		if arg != nil {
-			args[i] = ident(*arg)
-		}
-	}
-	return args
 }
 
 // ident returns the name from a kernel type such as "const char *filename".
@@ -179,7 +202,10 @@ func generate(calls []syscall, arch, slug string) string {
 	b.WriteString("// argNames holds the kernel argument names for each syscall.\n")
 	b.WriteString("var argNames = map[uint64][6]string{\n")
 	for _, c := range calls {
-		fmt.Fprintf(&b, "\t%d: %s,\n", c.nr, quoted(c.args))
+		for i, arg := range c.args {
+			c.args[i] = strconv.Quote(arg)
+		}
+		fmt.Fprintf(&b, "\t%d: {%s},\n", c.nr, strings.Join(c.args[:], ", "))
 	}
 	b.WriteString("}\n\n")
 
@@ -190,14 +216,6 @@ func generate(calls []syscall, arch, slug string) string {
 	}
 	b.WriteString("}\n")
 	return b.String()
-}
-
-func quoted(args [6]string) string {
-	list := make([]string, len(args))
-	for i, arg := range args {
-		list[i] = fmt.Sprintf("%q", arg)
-	}
-	return "{" + strings.Join(list, ", ") + "}"
 }
 
 func fail(err error) {

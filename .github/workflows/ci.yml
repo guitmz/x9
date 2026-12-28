@@ -3,6 +3,8 @@ name: CI
 on:
   push:
   pull_request:
+  schedule:
+    - cron: '17 6 * * 1'
 
 jobs:
   amd64:
@@ -14,10 +16,10 @@ jobs:
           go-version: 1.27
       # bump the key by hand when the tables change
       - uses: actions/cache@v6
+        if: github.event_name != 'schedule'
         with:
           path: gen/*-syscalls.json
           key: syscalls-v1
-          restore-keys: syscalls-
       - run: go run ./gen -all -fetch
       - run: git diff --exit-code
       - run: go build ./...

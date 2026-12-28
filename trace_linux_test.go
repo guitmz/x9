@@ -85,7 +85,7 @@ func TestAttachWaitErrorDetaches(t *testing.T) {
 	failWait := func(int, *syscall.WaitStatus, int, *syscall.Rusage) (int, error) {
 		return -1, waitErr
 	}
-	_, err := attachThreads(pid, 0, make(map[int]*task), failWait)
+	_, err := attachThreads(pid, 0, make(map[int]*task), failWait, options{}, time.Time{})
 	if !errors.Is(err, waitErr) {
 		skipIfPtraceDenied(t, err)
 		t.Fatalf("attach returned %v, want injected wait error", err)
@@ -111,6 +111,8 @@ func TestWaitAttached(t *testing.T) {
 			*st = syscall.WaitStatus(syscall.SIGTERM)
 		case 12:
 			return -1, syscall.ECHILD
+		case 14:
+			*st = 0x7f | syscall.WaitStatus(syscall.SIGTRAP)<<8 | ptraceEventStop<<16
 		case 13:
 			*st = 0x7f | syscall.WaitStatus(syscall.SIGSTOP)<<8
 		}
@@ -122,9 +124,12 @@ func TestWaitAttached(t *testing.T) {
 	if code != 7 || len(tasks) != 0 {
 		t.Fatalf("leader exit code %d, remaining tasks %v", code, tasks)
 	}
-	err := waitAttached([]int{12, 13}, tasks, 10, &code, wait)
-	if !errors.Is(err, syscall.ECHILD) || len(tasks) != 1 || tasks[13] == nil || !tasks[13].stopped {
+	err := waitAttached([]int{12, 13, 14}, tasks, 10, &code, wait)
+	if !errors.Is(err, syscall.ECHILD) || len(tasks) != 2 || tasks[13] == nil || tasks[14] == nil {
 		t.Fatalf("wait error %v, remaining tasks %v", err, tasks)
+	}
+	if sig, interrupt := tasks[13].pending(), tasks[14].pending(); sig != syscall.SIGSTOP || interrupt != 0 {
+		t.Fatalf("pending signals after SIGSTOP and interrupt: %d, %d", sig, interrupt)
 	}
 }
 
